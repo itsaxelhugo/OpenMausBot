@@ -1,20 +1,20 @@
 // Per-turn MCP transport for the Chat Completions runtime: approval is the caller's, and only
 // registered, schema-validated calls arrive here.
-import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, readdir, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
 import type { ValidateFunction } from "ajv";
 import { stripControlPlaneEnv } from "../config.ts";
 import type { SendTurnInput } from "../contracts.ts";
 import { cloudRole } from "../bot-box/detect.ts";
 import { redactSecretsInText } from "../redact.ts";
-import { MESSAGE_FILE_MAX_BYTES } from "../message-file.ts";
 import { augmentedPath } from "../env-path.ts";
 import { mcpCommandEnvironment } from "../mcp-environment.ts";
 import { cloudHomeConfigured } from "../cloud-home.ts";
 import { killCliTree, spawnCli } from "../procs.ts";
 import { AGENTS_TOOL_ALIASES } from "../../shared/agents-tool-names.ts";
 import { bridgedCallTarget, unbridgedServer } from "./agents-bridge.ts";
+import { closeComputerTransport, computerTransportKey, idleComputerClient, persistentComputerClient } from "./computer-transport.ts";
+import { boundedText, savedOrBounded } from "./mcp-result-files.ts";
+export { SAVED_RESULTS_FOLDER, SAVED_RESULTS_KEPT } from "./mcp-result-files.ts";
 import { chatImage, type ChatImagePart } from "./chat-images.ts";
 import { CALL_TOOL, DESCRIBE_TOOL, SEARCH_TOOL, ToolDirectory, directoryCallTarget, isDirectoryTool, type CatalogTool, type DirectoryResult } from "../mcp-directory.ts";
 import { AppObserver, modelVisible, withUiExtension } from "../mcp-app-observer.ts";
@@ -116,7 +116,6 @@ export interface ChatToolMountOptions {
 }
 const DEFAULT_CALL_MS = 10 * 60_000;
 const FRAME_BYTES = 2 * 1024 * 1024;
-const OUTPUT_BYTES = 50 * 1024;
 /** ask_user, which the runtime lists after the MCP tools. */
 const RUNTIME_TOOLS = 1;
 /** Past the limit a server is searched, not listed, so this only bounds what one server may offer. */
@@ -394,59 +393,6 @@ export class ChatMcpClient {
   }
 }
 
-/** How long a shared computer transport is kept after its last turn before it is closed, so an idle bot does not hold a
- * cua-driver child (and its daemon connection) open forever. A later turn before this rebuilds the transport. */
-const COMPUTER_TRANSPORT_IDLE_MS = 10 * 60_000;
-
-/** One shared computer transport, keyed by the bot and conversation it belongs to, so a label a bot created survives
- * across that bot's turns and is never visible to another bot or conversation (see persistentComputerClient). */
-interface PersistentComputerTransport { client: ChatMcpClient; idle?: ReturnType<typeof setTimeout>; }
-/** Process-level: the embedded cua-driver daemon outlives every turn, and a transport must too, so a session label the
- * bot created in one turn can be used in the next. Isolation is the key: it names one bot's one conversation. */
-const computerTransports = new Map<string, PersistentComputerTransport>();
-
-/** Closes every shared computer transport. Called on app quit, so no cua-driver child is left behind. */
-export function closeAllComputerTransports(): void {
-  // closeComputerTransport deletes from the map, so drain by taking a key at a time rather than iterating live.
-  for (let key = computerTransports.keys().next().value; key !== undefined; key = computerTransports.keys().next().value) {
-    closeComputerTransport(key);
-  }
-}
-
-/** Closes one shared computer transport for good (bot/conversation teardown, or app quit through closeAllComputerTransports). */
-export function closeComputerTransport(key: string): void {
-  const held = computerTransports.get(key);
-  if (!held) return;
-  computerTransports.delete(key);
-  if (held.idle) clearTimeout(held.idle);
-  // retire() forces the real kill even though the client is marked persistent, so teardown never just detaches.
-  void held.client.retire().catch(() => {});
-}
-
-/** The shared transport for `key`, created once and reused. The turn that mounts it reuses the same cua-driver child, so
- * the transport identity is stable and its session labels stay usable; the child is closed only on teardown or after
- * COMPUTER_TRANSPORT_IDLE_MS without a turn, never between two turns of the same bot. */
-export function persistentComputerClient(key: string, descriptor: Server): ChatMcpClient {
-  const existing = computerTransports.get(key);
-  if (existing) {
-    if (existing.idle) { clearTimeout(existing.idle); existing.idle = undefined; }
-    return existing.client;
-  }
-  const client = new ChatMcpClient(descriptor, true, false);
-  client.markPersistent();
-  computerTransports.set(key, { client });
-  return client;
-}
-
-/** Marks the shared transport at `key` idle, so a bot with no further turns does not hold its cua-driver child open. */
-function idleComputerClient(key: string): void {
-  const held = computerTransports.get(key);
-  if (!held) return;
-  if (held.idle) clearTimeout(held.idle);
-  held.idle = setTimeout(() => closeComputerTransport(key), COMPUTER_TRANSPORT_IDLE_MS);
-  held.idle.unref?.();
-}
-
 export function trimmedToolsNotice(trimmed: readonly TrimmedChatMcpServer[], limit: number | null = CHAT_TOOL_LIMIT): string | undefined {
   if (!trimmed.length) return undefined;
   const servers = trimmed.map(({ server, listed, of }) => `"${server}" listed ${listed} of ${of} tools`).join(", ");
@@ -509,57 +455,6 @@ export function chatToolNotices(session: Pick<ChatToolSession, "skipped" | "trim
   ];
 }
 
-function preview(bytes: Buffer): string {
-  let end = OUTPUT_BYTES;
-  while ((bytes[end] & 0xc0) === 0x80) end -= 1;
-  return bytes.subarray(0, end).toString();
-}
-
-function boundedText(value: string, bytes = Buffer.from(value)): string {
-  if (bytes.length <= OUTPUT_BYTES) return value;
-  return `${preview(bytes)}\n[MCP result truncated at 50KB; request less output.]`;
-}
-
-/** Folder, inside the bot's working folder, that keeps tool results too big to show the model whole. */
-export const SAVED_RESULTS_FOLDER = "mcp-results";
-/** Only the newest saved results are kept, so repeated big results cannot fill the disk. */
-export const SAVED_RESULTS_KEPT = 20;
-const SAVED_RESULT_NAME = /^result-.+-(\d+)-[0-9a-f]{6}\.txt$/;
-
-/** The file just written (`keep`) is never removed, even if the clock went back. */
-async function pruneSavedResults(dir: string, keep: string): Promise<void> {
-  const saved = (await readdir(dir)).flatMap((name) => {
-    const match = name === keep ? null : SAVED_RESULT_NAME.exec(name);
-    return match ? [{ name, at: Number(match[1]) }] : [];
-  }).sort((a, b) => b.at - a.at);
-  await Promise.all(saved.slice(SAVED_RESULTS_KEPT - 1).map(({ name }) => unlink(join(dir, name))));
-}
-
-/** A result over the limit is kept whole (secrets masked by `scrub`) in `folder`/mcp-results and the model reads its start and the file's path.
- * Without a folder, when the file cannot be written, or when it is over the attach limit, it is cut as before. */
-async function savedOrBounded(value: string, tool: string, folder: string | undefined, scrub: (text: string) => string): Promise<string> {
-  const bytes = Buffer.from(value);
-  if (bytes.length <= OUTPUT_BYTES || !folder) return boundedText(value, bytes);
-  try {
-    const dir = join(folder, SAVED_RESULTS_FOLDER);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    // Security: never follow a link the folder's contents put here to write outside the working folder.
-    if (!(await lstat(dir)).isDirectory()) throw new Error("not a folder");
-    const name = `result-${tool}-${Date.now()}-${randomBytes(3).toString("hex")}.txt`, file = join(dir, name);
-    // Key-shaped values are masked before the result reaches disk, as for every other kept tool result.
-    const kept = scrub(value);
-    // A file over the attach limit could not be attached, so it is cut as before.
-    if (Buffer.byteLength(kept) > MESSAGE_FILE_MAX_BYTES) return boundedText(value, bytes);
-    await writeFile(file, kept, { flag: "wx", mode: 0o600 });
-    await pruneSavedResults(dir, name).catch(() => {});
-    const kb = Math.ceil(bytes.length / 1024), masked = kept === value ? "" : " (secret-looking values in it are masked)";
-    return `${preview(bytes)}\n[MCP result is ${kb}KB; only the first 50KB is shown above. The full result is saved in ${file}${masked}]`;
-  } catch {
-    return boundedText(value, bytes);
-  }
-}
-
-/** Smaller models fill optional fields with "" instead of omitting them; for these a blank means omitted. */
 const BUILT_IN_BROWSER_BLANK_MEANS_OMITTED: Record<string, readonly string[]> = {
   agent_browser_read: ["url"],
   agent_browser_screenshot: ["ref", "selector"],
@@ -654,16 +549,6 @@ export function directServers(servers: ReadonlyArray<{ name: string; tools: numb
   return direct;
 }
 
-/** The key naming one bot's one conversation's shared computer transport, or undefined when this turn has no persistent
- * computer (no botId/conversation, or no host computer at all), in which case the computer mounts per turn as before. */
-export function computerTransportKey(options: Pick<ChatToolMountOptions, "botId" | "conversation">, descriptor: Server | undefined = undefined): string | undefined {
-  if (!options.botId || !options.conversation) return undefined;
-  // The descriptor's identity is part of the key: two different host computers (a rebuilt generation) never share one
-  // transport, so a stale child is never reused for a computer the bot was re-pointed at.
-  const identity = descriptor === undefined ? "" : hostComputerKey(descriptor);
-  return JSON.stringify([options.botId, options.conversation, identity]);
-}
-
 /** Under `schemaProfile` the model reads each tool's schema fitted to its provider; calls are still checked against the full one.
  * A tool result over 50KB is saved whole in `resultFolder`, the bot's working folder, after `scrub` masks secrets (see savedOrBounded).
  * `toolLimit` is the most tools the provider takes in one request, ask_user included; null when it takes any number. */
@@ -730,7 +615,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
   /** True when this turn mounted the bot's shared computer transport, which `close` releases rather than kills. */
   let persisted = false;
   /** The key naming this bot's one conversation's shared computer transport (see computerTransportKey), or undefined. */
-  const persistentKey = computerTransportKey(options, integrations?.localComputer);
+  const persistentKey = computerTransportKey({ botId: options.botId, conversation: options.conversation, descriptor: integrations?.localComputer });
   const close = (): Promise<void> => {
     if (closing) return closing;
     closed = true;
@@ -916,7 +801,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
       // This computer's own transport is shared across the bot's turns (persistentKey), so a session label it created
       // stays usable; every other server starts fresh each turn. The shared child is closed on teardown, not here.
       const shared = persistentKey !== undefined && descriptor === integrations?.localComputer;
-      const client = shared ? persistentComputerClient(persistentKey, descriptor) : new ChatMcpClient(descriptor, computerUse, index >= builtIns);
+      const client = shared ? persistentComputerClient(persistentKey, () => new ChatMcpClient(descriptor, true, index >= builtIns)) : new ChatMcpClient(descriptor, computerUse, index >= builtIns);
       if (shared) persisted = true; else clients.push(client);
       started.set(name, client);
       startedAt[index] = client;
