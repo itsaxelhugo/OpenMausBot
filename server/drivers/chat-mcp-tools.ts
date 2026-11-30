@@ -110,6 +110,9 @@ export interface ChatToolMountOptions {
   startupMs?: number;
   hostComputerMs?: number;
   conversation?: string;
+  /** The bot this turn belongs to. Together with `conversation` it keys this bot's shared computer transport, so a
+   * session label the bot created survives across its turns and no two bots share one transport. */
+  botId?: string;
   notice?: (line: { message: string; text: ServerText }) => void;
   background?: boolean;
   /** Started before the first request even with `background`: servers the conversation listed before, since a tool list
@@ -154,6 +157,14 @@ export function chatMcpEnvironment(serverEnv: Record<string, string>, source: No
 export class ChatMcpClient {
   private readonly frameBytes: number;
   private child: ReturnType<typeof spawnCli>;
+  /** A client kept across turns (see persistComputerClient): the transport is shared, so this turn's close detaches
+   * instead of killing the child, and the next turn reuses the same connection. */
+  private persistent = false;
+
+  /** Marks the client as the bot's shared computer transport (see persistentComputerClient). */
+  markPersistent(): void { this.persistent = true; }
+  /** True while the client is a shared transport not yet retired. */
+  get isPersistent(): boolean { return this.persistent; }
   private buffer = "";
   private nextId = 1;
   private frames = 0;
@@ -209,7 +220,34 @@ export class ChatMcpClient {
     void this.close().catch(() => {});
   }
 
+  /** A shared client (see persistentComputerClient): the turn releases its own calls but the transport and the child stay
+   * alive for the next turn. Returns true when the client was only detached, false when the child was (or is being) killed. */
+  private release(): boolean {
+    if (!this.persistent || this.closed) return false;
+    for (const entry of this.pending.values()) {
+      entry.cancel();
+      entry.reject(new Error("MCP session closed"));
+    }
+    this.pending.clear();
+    this.buffer = "";
+    // The transport and its child survive: only this turn's in-flight calls are dropped. A later turn's call reuses it.
+    return true;
+  }
+
   close(): Promise<void> {
+    if (this.closing) return this.closing;
+    if (this.release()) return Promise.resolve();
+    return this.terminate();
+  }
+
+  /** Ends the transport for good, even a shared one whose owner is still live: used when the transport itself failed, so
+   * a broken child is never reused by the next turn. */
+  retire(): Promise<void> {
+    this.persistent = false;
+    return this.close();
+  }
+
+  private terminate(): Promise<void> {
     if (this.closing) return this.closing;
     const started = performance.now();
     const inFlight = [...this.pending.values()].some((entry) => entry.method === "tools/call");
@@ -316,7 +354,7 @@ export class ChatMcpClient {
       if (keepOnRefusal && error instanceof McpRequestRefused) throw error;
       const elapsed = Math.round(performance.now() - started);
       const atFailure = writeState;
-      await this.close().catch(() => {});
+      await this.retire().catch(() => {});
       if (startupMs === undefined || !(error instanceof Error)) throw error;
       // Where startup stopped is for the server log; the person and the model keep the short reason.
       const { elapsed: cleanupMs, stopped } = this.cleanup!;
@@ -360,6 +398,59 @@ export class ChatMcpClient {
     }
     throw new Error("MCP tools/list exceeded the pagination limit");
   }
+}
+
+/** How long a shared computer transport is kept after its last turn before it is closed, so an idle bot does not hold a
+ * cua-driver child (and its daemon connection) open forever. A later turn before this rebuilds the transport. */
+const COMPUTER_TRANSPORT_IDLE_MS = 10 * 60_000;
+
+/** One shared computer transport, keyed by the bot and conversation it belongs to, so a label a bot created survives
+ * across that bot's turns and is never visible to another bot or conversation (see persistentComputerClient). */
+interface PersistentComputerTransport { client: ChatMcpClient; idle?: ReturnType<typeof setTimeout>; }
+/** Process-level: the embedded cua-driver daemon outlives every turn, and a transport must too, so a session label the
+ * bot created in one turn can be used in the next. Isolation is the key: it names one bot's one conversation. */
+const computerTransports = new Map<string, PersistentComputerTransport>();
+
+/** Closes every shared computer transport. Called on app quit, so no cua-driver child is left behind. */
+export function closeAllComputerTransports(): void {
+  // closeComputerTransport deletes from the map, so drain by taking a key at a time rather than iterating live.
+  for (let key = computerTransports.keys().next().value; key !== undefined; key = computerTransports.keys().next().value) {
+    closeComputerTransport(key);
+  }
+}
+
+/** Closes one shared computer transport for good (bot/conversation teardown, or app quit through closeAllComputerTransports). */
+export function closeComputerTransport(key: string): void {
+  const held = computerTransports.get(key);
+  if (!held) return;
+  computerTransports.delete(key);
+  if (held.idle) clearTimeout(held.idle);
+  // retire() forces the real kill even though the client is marked persistent, so teardown never just detaches.
+  void held.client.retire().catch(() => {});
+}
+
+/** The shared transport for `key`, created once and reused. The turn that mounts it reuses the same cua-driver child, so
+ * the transport identity is stable and its session labels stay usable; the child is closed only on teardown or after
+ * COMPUTER_TRANSPORT_IDLE_MS without a turn, never between two turns of the same bot. */
+export function persistentComputerClient(key: string, descriptor: Server): ChatMcpClient {
+  const existing = computerTransports.get(key);
+  if (existing) {
+    if (existing.idle) { clearTimeout(existing.idle); existing.idle = undefined; }
+    return existing.client;
+  }
+  const client = new ChatMcpClient(descriptor, true, false);
+  client.markPersistent();
+  computerTransports.set(key, { client });
+  return client;
+}
+
+/** Marks the shared transport at `key` idle, so a bot with no further turns does not hold its cua-driver child open. */
+function idleComputerClient(key: string): void {
+  const held = computerTransports.get(key);
+  if (!held) return;
+  if (held.idle) clearTimeout(held.idle);
+  held.idle = setTimeout(() => closeComputerTransport(key), COMPUTER_TRANSPORT_IDLE_MS);
+  held.idle.unref?.();
 }
 
 export function trimmedToolsNotice(trimmed: readonly TrimmedChatMcpServer[], limit: number | null = CHAT_TOOL_LIMIT): string | undefined {
@@ -569,6 +660,16 @@ export function directServers(servers: ReadonlyArray<{ name: string; tools: numb
   return direct;
 }
 
+/** The key naming one bot's one conversation's shared computer transport, or undefined when this turn has no persistent
+ * computer (no botId/conversation, or no host computer at all), in which case the computer mounts per turn as before. */
+export function computerTransportKey(options: Pick<ChatToolMountOptions, "botId" | "conversation">, descriptor: Server | undefined = undefined): string | undefined {
+  if (!options.botId || !options.conversation) return undefined;
+  // The descriptor's identity is part of the key: two different host computers (a rebuilt generation) never share one
+  // transport, so a stale child is never reused for a computer the bot was re-pointed at.
+  const identity = descriptor === undefined ? "" : hostComputerKey(descriptor);
+  return JSON.stringify([options.botId, options.conversation, identity]);
+}
+
 /** Under `schemaProfile` the model reads each tool's schema fitted to its provider; calls are still checked against the full one.
  * A tool result over 50KB is saved whole in `resultFolder`, the bot's working folder, after `scrub` masks secrets (see savedOrBounded).
  * `toolLimit` is the most tools the provider takes in one request, ask_user included; null when it takes any number. */
@@ -632,10 +733,17 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
   const startedAt: Array<ChatMcpClient | undefined> = [];
   let closed = false;
   let closing: Promise<void> | undefined;
+  /** True when this turn mounted the bot's shared computer transport, which `close` releases rather than kills. */
+  let persisted = false;
+  /** The key naming this bot's one conversation's shared computer transport (see computerTransportKey), or undefined. */
+  const persistentKey = computerTransportKey(options, integrations?.localComputer);
   const close = (): Promise<void> => {
     if (closing) return closing;
     closed = true;
     signal.removeEventListener("abort", cancel);
+    // The shared computer transport is not in `clients`: it survives this turn. Schedule its idle close so a bot that
+    // gets no further turn still releases its cua-driver child; a turn before then reuses the same transport.
+    if (persisted && persistentKey !== undefined) idleComputerClient(persistentKey);
     closing = Promise.allSettled(clients.map((client) => client.close())).then((results) => {
       if (results.some((result) => result.status === "rejected")) throw new ChatToolSessionError("MCP server shutdown could not be confirmed; execution outcome may be uncertain");
     });
@@ -643,6 +751,14 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
   };
   const cancel = () => { void close().catch(() => {}); };
   signal.addEventListener("abort", cancel, { once: true });
+  /** Ends a failed server's client for good. The shared computer transport is retired even though its owner lives, so a
+   * broken child is dropped from the registry and the next turn builds a fresh one instead of reusing it. */
+  const retireClient = (client: ChatMcpClient | undefined): Promise<void> => {
+    if (!client) return Promise.resolve();
+    if (persisted && client.isPersistent && persistentKey !== undefined) closeComputerTransport(persistentKey);
+    else void client.retire().catch(() => {});
+    return Promise.resolve();
+  };
   const definitions: ChatToolDefinition[] = [];
   const registered = new Map<string, RegisteredTool>();
   const catalog = new Map<string, RegisteredTool>();
@@ -694,7 +810,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
     const reason = error instanceof Error ? error.message : "MCP server failed to start";
     skipped.push({ server, reason });
     console.warn(`chat-mcp: skipping MCP server "${server}" for this turn: ${reason}${client?.startupPhase ? ` (${client.startupPhase})` : ""}`);
-    await client?.close();
+    await retireClient(client);
   };
   const offeredTools: Array<{ origin: ToolOrigin; tools: CheckedTool[] }> = [];
   let configured: Array<{ origin: ToolOrigin; tools: CheckedTool[] }> = [];
@@ -784,7 +900,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
           const phase = mount.value.origin.client.startupPhase;
           console.warn(`chat-mcp: this computer's tools did not start for this turn: ${reason}${phase ? ` (${phase})` : ""}`);
           options.notice?.(hostComputerNotice(options.conversation, reason));
-          await mount.value.origin.client.close().catch(() => {});
+          await retireClient(mount.value.origin.client);
         }
         standIn = { definition: hostComputerStandIn(reason), origin: mount.value.origin, ...(host.state === "starting" ? { ready: host.ready } : { reason }) };
         continue;
@@ -811,8 +927,11 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
     // Concurrent starts, consumed in config order so names and collision suffixes stay stable.
     const mounts = servers.map(async ([name, descriptor], index): Promise<Mounted> => {
       if (signal.aborted || closed) throw aborted();
-      const client = new ChatMcpClient(descriptor, computerUse, index >= builtIns);
-      clients.push(client);
+      // This computer's own transport is shared across the bot's turns (persistentKey), so a session label it created
+      // stays usable; every other server starts fresh each turn. The shared child is closed on teardown, not here.
+      const shared = persistentKey !== undefined && descriptor === integrations?.localComputer;
+      const client = shared ? persistentComputerClient(persistentKey, descriptor) : new ChatMcpClient(descriptor, computerUse, index >= builtIns);
+      if (shared) persisted = true; else clients.push(client);
       started.set(name, client);
       startedAt[index] = client;
       const computer = descriptor === integrations?.localComputer;
@@ -919,6 +1038,9 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
     } catch (error) {
       const reason = error instanceof Error ? error.message : "MCP transport failed; execution outcome may be uncertain";
       if (signal.aborted || callSignal.aborted || tool.required) {
+        // A required server (the agents server, or a Local VM the turn was given) failing ends the turn; retire its client
+        // first so a shared transport is not left detached-but-broken in the registry for the next turn.
+        await retireClient(tool.client);
         await close();
         throw new ChatToolSessionError(reason);
       }
@@ -926,7 +1048,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
       // outcome is uncertain can't run twice on it, and every other server carries on.
       if (error instanceof McpRequestRefused) return { ok: false, text: `${reason} That was the MCP server "${tool.server}".` };
       console.warn(`chat-mcp: MCP server "${tool.server}" stopped for this turn: ${reason}`);
-      await tool.client.close().catch(() => {});
+      await retireClient(tool.client);
       return { ok: false, text: `${reason} That was the MCP server "${tool.server}". It is stopped for the rest of this turn; your other tools still work.` };
     }
   };
