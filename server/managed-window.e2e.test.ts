@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import { launchVerificationServer, verificationServerArgs, verificationServerEnvironment, type VerificationServer } from "../scripts/control-omb.ts";
 import { MANAGED_WINDOW_PATH } from "./managed-window-tool.ts";
 import { waitForExit } from "./testing/cleanup.ts";
@@ -37,12 +37,13 @@ async function api<T = unknown>(method: string, path: string, body?: unknown, st
   return result as T;
 }
 
-afterAll(async () => {
+afterEach(async () => {
   await waitForExit(child, { signal: "SIGTERM" });
   await fixture?.close();
+  child = fixture = undefined;
 });
 
-it.runIf(process.platform === "darwin")("uses two concurrent Layar lanes through real authenticated turns and closes both on completion", async () => {
+it.runIf(process.platform === "darwin").each(["fixed", "adaptive"] as const)("uses two concurrent %s Layar lanes through real authenticated turns", async (layout) => {
   fixture = await launchVerificationServer({}, undefined, undefined, undefined, undefined, { scripted: true });
   const { info } = fixture;
   url = info.url;
@@ -73,7 +74,7 @@ it.runIf(process.platform === "darwin")("uses two concurrent Layar lanes through
   const ready = (bot: Bot) => join(info.dataDir, `ready-${bot.id}`);
   const work = (bot: Bot, key: string) => ({ key, match: [key], reply: `Done ${key}`, readyFile: ready(bot), gateFile: release, timeoutMs: 30_000, steps: [
     step({ action: "open", url: fixtureUrl }),
-    step({ action: "show", display: "lg" }),
+    ...(layout === "fixed" ? [step({ action: "show", display: "lg" })] : []),
     step({ action: "read" }),
     step({ action: "click", selector: "#dummy" }),
     step({ action: "type", selector: "#dummy", value: key }),
@@ -88,7 +89,8 @@ it.runIf(process.platform === "darwin")("uses two concurrent Layar lanes through
   }, info.dataDir, Number(new URL(url).port));
   Object.assign(env, {
     OMB_AGENTS_TOOL_BRIDGE: "0", OMB_LAYAR_PILOT: "1", OMB_LAYAR_FIXTURE_URL: fixtureUrl, OMB_LAYAR_INSTALL_DIR: install,
-    OMB_LAYAR_BOTS: JSON.stringify({ [a.id]: "Alpha", [b.id]: "BETA" }),
+    ...(layout === "adaptive" ? { OMB_LAYAR_SPLIT: "1", OMB_LAYAR_BOTS: JSON.stringify({ [a.id]: { label: "Alpha", display: "lg" }, [b.id]: { label: "BETA", display: "lg" } }) }
+      : { OMB_LAYAR_BOTS: JSON.stringify({ [a.id]: "Alpha", [b.id]: "BETA" }) }),
   });
   const log = openSync(info.logPath, "a", 0o600);
   child = spawn(process.execPath, verificationServerArgs(env), { env, stdio: ["ignore", log, log] });
@@ -110,7 +112,13 @@ it.runIf(process.platform === "darwin")("uses two concurrent Layar lanes through
   expect([existsSync(join(root, "Alpha")), existsSync(join(root, "BETA"))]).toEqual([true, true]);
   const slots = join(info.dataDir, "MausBot-status", "slots");
   const cursors = join(info.dataDir, "MausBot-cursor", "state");
-  expect(readdirSync(slots).sort()).toEqual(["lg-1.txt", "lg-2.txt"]);
+  expect(readdirSync(slots).sort()).toEqual(layout === "adaptive" ? ["lg-1.txt", "lg-2.txt", "lg-3.txt", "lg-4.txt"] : ["lg-1.txt", "lg-2.txt"]);
+  if (layout === "adaptive") {
+    const frames = join(root, "..", "split-frames", "lg");
+    expect(["Alpha", "BETA"].map((label) => readFileSync(join(frames, label), "utf8").trim()).sort()).toEqual([
+      "Q1 1010 -1055 960 1055", "Q2 1970 -1055 960 1055",
+    ]);
+  }
   expect(readdirSync(cursors).sort()).toEqual(["Alpha.cur", "BETA.cur"]);
   writeFileSync(release, "");
 

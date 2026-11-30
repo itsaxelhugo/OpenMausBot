@@ -99,6 +99,7 @@ import { chartRenderer, compileChart, dataEngine, validateVegaLite } from "./dat
 import { DATA_INTERNAL_MCP_PATH, dataRpc } from "./data/rpc.ts";
 import { removeRetiredAppFiles } from "./retired-apps.ts"; import { createEmailRoutes } from "./routes/email.ts"; import { createEmailHost, EMAIL_INTERNAL_MCP_PATH, emailAccess } from "./email/host.ts"; import { createEmailService } from "./email/service.ts"; import { createPostizRoutes } from "./routes/postiz.ts"; import { createPostiz } from "./postiz/service.ts";
 import { createManagedWindows, managedWindowConfig } from "./managed-window.ts";
+import type { PreviewUpdate } from "./managed-split-host.ts";
 import { MANAGED_WINDOW_PATH, MANAGED_WINDOW_TOOL } from "./managed-window-tool.ts";
 import { createPhones } from "./host/phones.ts";
 import { NOT_THE_OWNER } from "./phones/owner.ts";
@@ -749,7 +750,8 @@ const SESSION_COOKIE = sessionCookieName(PORT, ENVIRONMENT_ID);
 const HOSTED_WORKSPACE = hostedWorkspaceConfigured();
 let workspaceAccess: WorkspaceAccess | null = null;
 const DESKTOP_MANAGED = process.env.OMB_DESKTOP_PARENT === "1";
-const managedWindows = createManagedWindows(DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE ? managedWindowConfig(process.env) : null);
+const managedWindows = createManagedWindows(DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE ? managedWindowConfig(process.env) : null,
+  undefined, (update) => postDesktopPrivateMessage({ type: "openmausbot:split-preview", ...update }));
 const SHARED_WORKSPACE_FULL_ACCESS = sharedWorkspaceFullAccessConfigured();
 const sharedWorkspaceFullAccessEnabled = () => SHARED_WORKSPACE_FULL_ACCESS && Boolean(workspaceAccess) && entitled("admin");
 const HOSTED_FULL_ACCESS_REFUSAL = "On a shared company workspace Full access comes only from the operator's dedicated policy";
@@ -1407,7 +1409,7 @@ type UtilityParentPort = {
 };
 // Only Electron's utility process supplies parentPort, private to the desktop main process; plain Node leaves it absent.
 const utilityParentPort = (process as NodeJS.Process & { parentPort?: UtilityParentPort }).parentPort; const linkLimits = createLinkLimits({ cloud: () => Boolean(CLOUD_HOME) || botLink.link.role() === "acceptor", node: (id) => coordinator.node(id), confinable: (bot) => registry.get(store.bot(bot.id)?.modelSelection.instanceId ?? "")?.adapter.capabilities.guestTurns === "confined" });
-type DesktopPrivateMessage = BrowserCleanupWireRequest | import("./login-handoff.ts").LoginHandoffResult | {
+type DesktopPrivateMessage = BrowserCleanupWireRequest | import("./login-handoff.ts").LoginHandoffResult | (PreviewUpdate & { type: "openmausbot:split-preview" }) | {
   type: "openmausbot:browser-control";
   botId: string;
   held: true;

@@ -38,9 +38,15 @@ import { createSystemTray } from "./system-tray.mjs";
 import { createLendingIndicator } from "./lending-indicator.mjs";
 import { createLendingDialogs } from "./lending-dialogs.mjs";
 import { createActivityWindow } from "./lending-activity-window.mjs";
+import { createManagedSplitPreview } from "./managed-split-preview.mjs";
 import { missingPermissions } from "./lent-screen-failures.mjs";
 import { createScreenControl } from "./screen-control.mjs"; import { createAskPrompt } from "./ask-prompt.mjs";
 let startupScreen = null;
+const managedSplitPreview = createManagedSplitPreview({ createWindow: (options) => new BrowserWindow(options), screen });
+void app.whenReady().then(() => {
+  screen.on("display-removed", managedSplitPreview.displaysChanged);
+  screen.on("display-metrics-changed", managedSplitPreview.displaysChanged);
+});
 let desktopTray = null, linuxTray = null; // Linux: an Open/Quit icon the window never hides into, since not every desktop shows it.
 import { collisionFreeDownloadPath, defaultSaveName, openFolder, openHtmlCopy, openLogsFolder, revealDownloadWhenDone, revealInFolder, withSavableFile } from "./save-file.mjs";
 import { desktopViewerPermissionAllowed } from "./desktop-viewer-permissions.mjs";
@@ -1140,6 +1146,7 @@ async function startServerOn(port, dataDir = runningDataDir ?? startupEnvironmen
   proc.on("message", (message) => {
     if (!serverSupervisor.isCurrent(proc)) return;
     try {
+      if (managedSplitPreview.receive(proc, message)) return;
       if (browserPanes.receive(proc, message) || trustedApprovalMode.receive(proc, message)) return;
       if (managedDesktopRelay.receive(proc, message)) return;
       if (orgLibrary?.receive(message)) return;
@@ -1159,6 +1166,7 @@ async function startServerOn(port, dataDir = runningDataDir ?? startupEnvironmen
     exited = true;
     trustedApprovalMode.rejectProcess(proc);
     managedDesktopRelay.rejectProcess(proc);
+    managedSplitPreview.detach(proc);
     resolveServerExit();
     slog(`exited code=${code}`);
   });

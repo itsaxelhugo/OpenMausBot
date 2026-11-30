@@ -1,6 +1,6 @@
 # Managed Chrome windows on one Mac
 
-The opt-in macOS pilot gives two bots one disposable Chrome window each on the same LG or Dell display. It uses Layar v2's per-window browser commands. Native This Computer input still uses the shared `computer:host` lock.
+The opt-in macOS pilot gives bots separate disposable Chrome windows on LG or Dell. It uses Layar v2's per-window browser commands. Native This Computer input still uses the shared `computer:host` lock.
 
 ## Activate in a disposable development fixture
 
@@ -19,12 +19,22 @@ The opt-in macOS pilot gives two bots one disposable Chrome window each on the s
 
 4. From the local desktop window, send a fresh request to each bot to open the configured fixture, show it on the same display, and click or type a different dummy value. Verify both windows are visible at once, each shows its own value, and the foreground app stays where it was. Verify the windows close when the turns end or when the person takes control. Ask each bot to use `managed_window` explicitly.
 
-The pilot is off by default because it depends on a separately installed native helper and the Mac's known display layout. It accepts LG and Dell at Layar's expected non-mirrored positions. If the chosen display is full, the bot can continue in the background. A focus loss reported during a call, or detected on the next call, stops the affected lane and requests cleanup. A whole-desktop claim stops both pilot lanes. An unconfirmed close quarantines that bot's pilot lane for the rest of the server run. If that happens, inspect the disposable environment before running the pilot again. Removing `OMB_LAYAR_PILOT` disables it on the next server start. Layar's existing `OFF` marker blocks further pilot actions on the current run.
+The pilot is off by default because it depends on a separately installed native helper and the Mac's known display layout. It accepts LG and Dell at Layar's expected non-mirrored positions. If the chosen display is full, the bot can continue in the background. A focus loss reported during a call, or detected on the next call, stops the affected lane and requests cleanup. A whole-desktop claim stops all pilot lanes. An unconfirmed close quarantines that bot's pilot lane for the rest of the server run. If that happens, inspect the disposable environment before running the pilot again. Removing `OMB_LAYAR_PILOT` disables it on the next server start. Layar's existing `OFF` marker blocks further pilot actions on the current run.
+
+## Adaptive split screen
+
+In the disposable desktop fixture, add `OMB_LAYAR_SPLIT=1`. Register up to 24 test bots in `OMB_LAYAR_BOTS`, using records such as `{"first-bot-id":{"label":"Pilot Alpha","display":"lg"},"second-bot-id":{"label":"Pilot Beta","display":"dell"}}`. An assigned bot appears when it opens the configured page. A bare label leaves monitor selection to `show`. `hide`, `close`, and the end of a turn remove the bot from the view.
+
+- Each monitor uses its own available work area. One window fills it, two split into columns, three use one tall window and two stacked windows, and four use a 2 × 2 grid.
+- Five or more active windows on one monitor switch to a passive grid of refreshed thumbnails. Bots continue acting in their own background windows. The preview uses only the exact disposable fixture pages and removes temporary image files after conversion.
+- The split view reserves an entire empty monitor through Layar v2's shared slot reservation. If a slot is already occupied or the display is unplugged, bots keep working in the background. With the test display connected again and free, the view returns. Xiaomi does not receive Chrome windows or preview panels.
+- On the Mac, test 1 → 2 → 4 → 5 → 4 active bots on LG while one bot remains on Dell. Check that thumbnail images change when each background bot types, no window overlaps or covers Xiaomi, the same windows stay open during layout changes, and the frontmost app and pointer stay in place. Disconnect LG, check that its bots can still type, and reconnect it. End the turns and confirm both displays release their slots and the previews close.
 
 ## Automated verification
 
 ```sh
-pnpm exec vitest run server/managed-window.test.ts server/managed-window.e2e.test.ts server/host-lazy-claim.e2e.test.ts server/turn-resources.test.ts
+pnpm exec vitest run server/managed-split-{layout,watch,host}.test.ts server/managed-window.test.ts server/managed-window.e2e.test.ts server/host-lazy-claim.e2e.test.ts server/turn-resources.test.ts
+node --test electron/managed-split-preview.node-test.mjs
 ```
 
 The macOS fixture uses the standard verification launcher, a scripted engine, and a Layar stand-in. Its two open calls wait for each other and each window stays open until the test releases both turns. It exercises the real authenticated tool route without opening Chrome or accessing a desktop. Physical visibility and focus on the Mac require the separate disposable check above.

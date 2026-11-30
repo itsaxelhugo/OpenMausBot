@@ -54,7 +54,7 @@ describe("managed windows", () => {
     for (const value of ["http://localhost:8989/dummy.html", "http://127.0.0.1:8989@elsewhere.test/dummy.html", "https://127.0.0.1:8989/dummy.html", "http://127.0.0.1:8989/dummy.html?next=https://elsewhere.test"]) {
       expect(managedWindowConfig({ ...env, OMB_LAYAR_FIXTURE_URL: value }, "darwin")).toBeNull();
     }
-    for (const pair of [["Alpha", "alpha"], ["Alpha", "Alpha · 1"], ["Alpha", "Alpha#1"], ["Alpha", "--foo"], ["Alpha", "../x"]]) {
+    for (const pair of [["Alpha", "alpha"], ["Alpha-Lead", "Alpha Lead"], ["Alpha", "Alpha · 1"], ["Alpha", "Alpha#1"], ["Alpha", "--foo"], ["Alpha", "../x"]]) {
       expect(managedWindowConfig({ ...env, OMB_LAYAR_BOTS: JSON.stringify({ first: pair[0], second: pair[1] }) }, "darwin")).toBeNull();
     }
     const catalog = (flags: NodeJS.ProcessEnv) => availableTools(catalogProfileFromEnv(flags)).map((tool) => tool.name);

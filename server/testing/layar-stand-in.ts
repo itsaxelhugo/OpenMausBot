@@ -6,17 +6,19 @@ export function installLayarStandIn(parent: string, fixtureUrl: string): string 
   mkdirSync(join(install, "bin"), { recursive: true });
   mkdirSync(join(parent, "MausBot-status", "slots"), { recursive: true });
   mkdirSync(join(parent, "MausBot-cursor", "state"), { recursive: true });
+  writeFileSync(join(install, "milik.mjs"), "export async function withLock(_file, task) { return task(); }");
   writeFileSync(join(parent, "MausBot-status", "slot.sh"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   writeFileSync(join(parent, "MausBot-cursor", "cursor.sh"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   writeFileSync(join(install, "bin", "layarwin"), `#!/bin/sh
 case "$1" in
   front) echo 111;;
-  screens) echo '[{"nama":"LG HDR","x":1010,"y":-1080,"w":1920,"h":1080}]';;
+  screens) echo '[{"nama":"LG HDR","x":1010,"y":-1080,"w":1920,"h":1080,"vx":1010,"vy":-1055,"vw":1920,"vh":1055}]';;
   *) exit 1;;
 esac
 `, { mode: 0o700 });
   writeFileSync(join(install, "layar.mjs"), `#!/usr/bin/env node
 import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 const [action, bot, arg, value] = process.argv.slice(2);
 const root = process.env.LAYAR_ROOT;
@@ -31,6 +33,7 @@ const quadrant = bot === "Alpha" ? 1 : 2;
 const slotFile = join(process.env.HOME, "MausBot-status", "slots", "lg-" + quadrant + ".txt");
 const cursorFile = join(process.env.HOME, "MausBot-cursor", "state", bot + ".cur");
 const window = bot === "Alpha" ? "abcdef01" : "abcdef02";
+const split = process.env.LAYAR_UJI_SLOT;
 const url = ${JSON.stringify(fixtureUrl)};
 const context = { pemilik: bot, window, url };
 const out = (extra) => console.log(JSON.stringify({ ok: true, bot, fokus_tetap: true, ...extra }));
@@ -46,15 +49,24 @@ if (action === "open") {
 } else if (!existsSync(own)) process.exit(1);
 else if (action === "read") out({ url, text: bot + " dummy text", konteks: context, arahan: "never return native metadata" });
 else if (action === "show") {
-  writeFileSync(slotFile, bot, { flag: "wx" });
+  let slot = "Q" + quadrant, frame;
+  if (split) {
+    const [which, ...values] = execFileSync("/bin/bash", [split, "claim", arg, bot], { encoding: "utf8" }).trim().split(" ");
+    const [x, y, w, h] = values.map(Number);
+    slot = which;
+    frame = { x, y, w, h };
+  } else writeFileSync(slotFile, bot, { flag: "wx" });
   writeFileSync(cursorFile, bot + "\\t1\\t1490\\t-810\\t0\\t0\\n");
-  out({ mode: "tampil", slot: "lg-Q" + quadrant, konteks: context });
+  out({ mode: "tampil", slot: "lg-" + slot, frame, konteks: context });
 }
 else if (action === "click" || action === "type") out({ konteks: context });
-else if (action === "hide") out({ mode: "background", tersembunyi: true });
+else if (action === "hide") {
+  if (split) rmSync(cursorFile, { force: true });
+  out({ mode: "background", tersembunyi: true });
+}
 else if (action === "close") {
   rmSync(own);
-  rmSync(slotFile, { force: true });
+  if (!split) rmSync(slotFile, { force: true });
   rmSync(cursorFile, { force: true });
   out({ closed: true });
 }
