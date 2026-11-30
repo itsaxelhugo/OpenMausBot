@@ -44,6 +44,7 @@ const LINES: Record<string, number> = {
   "src/components/AttachmentPreview.tsx": 1016,
   "server/meetings/meetbot.ts": 1047,
   "electron/data-dir-lease.node-test.mjs": 846, // the data-folder lease's own tests: many platform cases (Windows probes in data-dir-lease-windows.node-test.mjs)
+  "server/drivers/agents-call.ts": 1008, // the tool-call dispatch table: one branch per tool, the pilot added managed_window here
 };
 
 function sourceFiles(): string[] {

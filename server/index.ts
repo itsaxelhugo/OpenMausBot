@@ -98,9 +98,7 @@ import { cloudComputerRpc } from "./cloud-computer-tools.ts"; import { createBoa
 import { chartRenderer, compileChart, dataEngine, validateVegaLite } from "./data/deps.ts";
 import { DATA_INTERNAL_MCP_PATH, dataRpc } from "./data/rpc.ts";
 import { removeRetiredAppFiles } from "./retired-apps.ts"; import { createEmailRoutes } from "./routes/email.ts"; import { createEmailHost, EMAIL_INTERNAL_MCP_PATH, emailAccess } from "./email/host.ts"; import { createEmailService } from "./email/service.ts"; import { createPostizRoutes } from "./routes/postiz.ts"; import { createPostiz } from "./postiz/service.ts";
-import { createManagedWindows, managedWindowConfig } from "./managed-window.ts";
-import type { PreviewUpdate } from "./managed-split-host.ts";
-import { MANAGED_WINDOW_PATH, MANAGED_WINDOW_TOOL } from "./managed-window-tool.ts";
+import { createManagedWindows, managedWindowConfig } from "./managed-window.ts"; import type { PreviewUpdate } from "./managed-split-host.ts"; import { MANAGED_WINDOW_PATH, MANAGED_WINDOW_TOOL } from "./managed-window-tool.ts";
 import { createPhones } from "./host/phones.ts";
 import { NOT_THE_OWNER } from "./phones/owner.ts";
 import { PHONE_INTERNAL_MCP_PATH } from "./phones/rpc.ts";
@@ -750,8 +748,7 @@ const SESSION_COOKIE = sessionCookieName(PORT, ENVIRONMENT_ID);
 const HOSTED_WORKSPACE = hostedWorkspaceConfigured();
 let workspaceAccess: WorkspaceAccess | null = null;
 const DESKTOP_MANAGED = process.env.OMB_DESKTOP_PARENT === "1";
-const managedWindows = createManagedWindows(DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE ? managedWindowConfig(process.env) : null,
-  undefined, (update) => postDesktopPrivateMessage({ type: "openmausbot:split-preview", ...update }));
+const managedWindows = createManagedWindows(DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE ? managedWindowConfig(process.env) : null, undefined, (update) => postDesktopPrivateMessage({ type: "openmausbot:split-preview", ...update }));
 const SHARED_WORKSPACE_FULL_ACCESS = sharedWorkspaceFullAccessConfigured();
 const sharedWorkspaceFullAccessEnabled = () => SHARED_WORKSPACE_FULL_ACCESS && Boolean(workspaceAccess) && entitled("admin");
 const HOSTED_FULL_ACCESS_REFUSAL = "On a shared company workspace Full access comes only from the operator's dedicated policy";
@@ -1477,11 +1474,7 @@ const phoneSecrets = new PhoneSecretBridge(postDesktopPrivateMessage, undefined,
 utilityParentPort?.on("message", (event) => {
   const message = event?.data;
   try {
-    if (desktopComputer.receive(message)) {
-      if (!desktopComputer.connection()) managedWindows.disconnect();
-      return;
-    }
-    if (applyDesktopMutationTokenMessage(message) || tailnetShare.receive(message, (answer) => utilityParentPort?.postMessage(answer))) return;
+    if (desktopComputer.receive(message)) { if (!desktopComputer.connection()) managedWindows.disconnect(); return; } if (applyDesktopMutationTokenMessage(message) || tailnetShare.receive(message, (answer) => utilityParentPort?.postMessage(answer))) return;
     if (handleDesktopTrustedApprovalMessage(message) || linkLimits.receive(message)) return;
     if (browserCleanup.receive(message)) return;
     if (phoneSecrets.receive(message) || botLogins.receiveHandoff(message, postDesktopPrivateMessage, (what) => cloudConnections.handoff(what))) return;
@@ -1599,8 +1592,7 @@ type InternalCapability = {
   teamComputerId?: string;
   /** Set only by the harness at attach; null: mounted, and the first call creates or wakes the Boat. */
   boxId?: string | null;
-  browserSession?: string;
-  managedWindow?: true;
+  browserSession?: string; managedWindow?: true;
   roomHandoffId?: string;
   attachedFiles?: number;
   /** attach_file may also deliver files saved outside the conversation's folders. Never on a Cloud home or a hosted workspace. */
@@ -1705,9 +1697,7 @@ function endForeignTurns(threadId: string, generation?: string): void {
   }
 }
 
-function revokeInternalCapabilityGeneration(threadId: string, generation: string): void {
-  managedWindows.end({ threadId, generation });
-  gmailDrafts.endTurn(generation);
+function revokeInternalCapabilityGeneration(threadId: string, generation: string): void { managedWindows.end({ threadId, generation }); gmailDrafts.endTurn(generation);
   if (standInRoots.delete(generation)) coordinator.endTurn(generation, { ok: true, text: "" });
   endForeignTurns(threadId, generation);
   if (guestDrivenTurns.get(threadId) === generation) guestDrivenTurns.delete(threadId);
@@ -1806,16 +1796,12 @@ function agentsIntegration(
   threadId: string,
   depth: number,
   skillAuthoring: boolean,
-  generation: string,
-  roomHandoffId?: string,
-  hostFiles = false, automated = false, managedWindow = false,
+  generation: string, roomHandoffId?: string, hostFiles = false, automated = false, managedWindow = false,
 ) {
   const bot = store.bot(botId), speaking = botForThread(botId, threadId) ?? bot;
   // Only advertises the tools; the routes behind them refuse regardless.
-  const host = { skillAuthoring: skillAuthoringEnabled(cfg), skillBurger: skillBurgerEnabled(cfg), sharedComputers: botLending(), cloudHome: Boolean(CLOUD_HOME), team: Boolean(CLOUD_TEAM), board: Boolean(CLOUD_TEAM),
-    voiceNotes: tts.voiceReady(cfg, speaking?.voice) && speaking?.voiceNotes !== false, x: Boolean(researchCredential(cfg.treg?.key)), research: researchAvailability.available(), imageGeneration: imageGenerationReady(cfg), meetings: boat.boatConfigured(cfg), appHosting: hostingCredential() !== null, localVm: localVmAvailability.available(), managedWindow };
-  return { ...agentsProxyLaunch(), env: agentsServerEnv({ threadId, bot: bot ?? { id: botId }, room: Boolean(store.groupByThread(threadId)), teamComputer: Boolean(bot && inheritedTeamComputer(bot)), botDriven: automated || botDrivenConversation(store.taskByThread(botId, threadId)), host },
-    { generation, depth, skillAuthoring, roomHandoffId, ...(hostFiles && !CLOUD_HOME && !HOSTED_WORKSPACE ? { deliversSavedFiles: true } : {}) },
+  const host = { skillAuthoring: skillAuthoringEnabled(cfg), skillBurger: skillBurgerEnabled(cfg), sharedComputers: botLending(), cloudHome: Boolean(CLOUD_HOME), team: Boolean(CLOUD_TEAM), board: Boolean(CLOUD_TEAM), voiceNotes: tts.voiceReady(cfg, speaking?.voice) && speaking?.voiceNotes !== false, x: Boolean(researchCredential(cfg.treg?.key)), research: researchAvailability.available(), imageGeneration: imageGenerationReady(cfg), meetings: boat.boatConfigured(cfg), appHosting: hostingCredential() !== null, localVm: localVmAvailability.available(), managedWindow };
+  return { ...agentsProxyLaunch(), env: agentsServerEnv({ threadId, bot: bot ?? { id: botId }, room: Boolean(store.groupByThread(threadId)), teamComputer: Boolean(bot && inheritedTeamComputer(bot)), botDriven: automated || botDrivenConversation(store.taskByThread(botId, threadId)), host }, { generation, depth, skillAuthoring, roomHandoffId, ...(hostFiles && !CLOUD_HOME && !HOSTED_WORKSPACE ? { deliversSavedFiles: true } : {}) },
     (turn) => mintInternalCapability({ botId, threadId, kind: "agents", createdBots: 0, openedThreads: 0, ...turn, ...(managedWindow ? { managedWindow: true } : {}) }), `http://127.0.0.1:${PORT}`) };
 }
 
@@ -2078,9 +2064,7 @@ function claimTurnResource(owner: TurnOwner, resource: string): boolean {
 }
 const parkedSeatTaken = (nodeId: string): boolean => { const seat = parkedSeats.get(nodeId); return seat !== undefined && (!turnResources.free(seat) || sharedVm.personHolds(seat)); };
 
-function releaseTurnResources(owner: TurnOwner | undefined): void {
-  if (!owner) return;
-  managedWindows.end(owner);
+function releaseTurnResources(owner: TurnOwner | undefined): void { if (!owner) return; managedWindows.end(owner);
   if (autoVmClaims.get(owner.threadId)?.owner.generation === owner.generation) autoVmClaims.delete(owner.threadId);
   cancelYourComputerAsks(owner.threadId, owner.generation);
   if (settlingResourceOwners.get(owner.threadId) === owner.generation) settlingResourceOwners.delete(owner.threadId);
@@ -2448,8 +2432,7 @@ const computerControl = new ComputerControl((key) => { for (const botId of share
 }, Date.now, (ref) => signInCardWaits(signInMessage(ref.botId, ref.threadId, ref.messageId)?.signIn));
 function announceControl(botId: string): void {
   const snapshot = sharedVm.botSnapshot(botId);
-  computerControlRevision.set(botId, (computerControlRevision.get(botId) ?? 0) + 1);
-  if (snapshot.held) managedWindows.hold(botId);
+  computerControlRevision.set(botId, (computerControlRevision.get(botId) ?? 0) + 1); if (snapshot.held) managedWindows.hold(botId);
   // One-way, fail-closed mirror into Electron: never send release, since a loopback caller can influence the server record.
   if (snapshot.held && /^[A-Za-z0-9_-]{1,120}$/.test(botId)) {
     postDesktopPrivateMessage({ type: "openmausbot:browser-control", botId, held: true });
@@ -3067,21 +3050,13 @@ const liveApprovalMode = createLiveApprovalMode({ store, turnLevel: approvalMode
 
 function managedWindowAllowed(turn: Pick<InternalCapability, "botId" | "threadId" | "generation">): boolean {
   const { botId, threadId, generation } = turn;
-  if (sharedMembership() || cloudGuestDriven(threadId) || !desktopComputer.connection() || turnResources.holder("computer:host") ||
-      computerPlaceRefusal("thisComputer") || sharedVm.snapshot(botId, threadId).held) return false;
+  if (sharedMembership() || cloudGuestDriven(threadId) || !desktopComputer.connection() || turnResources.holder("computer:host") || computerPlaceRefusal("thisComputer") || sharedVm.snapshot(botId, threadId).held) return false;
   const request = directRequestOwners.get(threadId);
-  if (request?.generation !== generation || request.kind !== "person" || !request.personLine || request.stopped ||
-      request.automation || turnOrigin(turn).kind !== "user" || isUnattended(botId, threadId) || store.groupByThread(threadId)) return false;
+  if (request?.generation !== generation || request.kind !== "person" || !request.personLine || request.stopped || request.automation || turnOrigin(turn).kind !== "user" || isUnattended(botId, threadId) || store.groupByThread(threadId)) return false;
   const line = store.messagesFor(threadId).find((message) => message.id === request.messageId);
   if (!ownWindowLine(threadId, line)) return false;
-  const current = store.bot(botId);
-  const task = store.taskByThread(botId, threadId);
-  const mounted = turnComputerResources.get(threadId);
-  const scope = current?.toolScope;
-  return Boolean(current && managedWindows.has(botId, current.name) && task && current.computer !== "off" && current.browser !== false && builtInBrowserEnabled(cfg) &&
-    chosenPlace(task, current.computer) === "local" && mounted?.resource === "computer:host" && mounted.owner.generation === generation &&
-    !computerSelectionTurns.get(threadId)?.selected && liveApprovalMode(current, threadId, false) === "full" &&
-    allowsTool(scope, { kind: "mcp", server: "agents", name: MANAGED_WINDOW_TOOL }) && canUseMcpServer(scope, "computer"));
+  const current = store.bot(botId), task = store.taskByThread(botId, threadId), mounted = turnComputerResources.get(threadId), scope = current?.toolScope;
+  return Boolean(current && managedWindows.has(botId, current.name) && task && current.computer !== "off" && current.browser !== false && builtInBrowserEnabled(cfg) && chosenPlace(task, current.computer) === "local" && mounted?.resource === "computer:host" && mounted.owner.generation === generation && !computerSelectionTurns.get(threadId)?.selected && liveApprovalMode(current, threadId, false) === "full" && allowsTool(scope, { kind: "mcp", server: "agents", name: MANAGED_WINDOW_TOOL }) && canUseMcpServer(scope, "computer"));
 }
 
 function roomTurnApprovalMode(bot: BotRecord, threadId: string, orchestration?: GroupTurnOrchestration): ApprovalMode {
@@ -6072,8 +6047,7 @@ function selectTurnPlace(turn: { botId: string; threadId: string; generation: st
   const bot = store.projectBotForTask(turn.botId, turn.threadId);
   if (!source || source.generation !== turn.generation || !bot || bot.computer === "off" || (source.handoff && surface !== "browser")) return false;
   if (source.selected) return source.selected === surface;
-  source.selected = surface; source.fresh = fresh;
-  managedWindows.hold(turn.botId, turn);
+  source.selected = surface; source.fresh = fresh; managedWindows.hold(turn.botId, turn);
   source.previousSurface = store.taskByThread(bot.id, bot.threadId)?.surface;
   return true;
 }
@@ -8161,8 +8135,7 @@ async function beginTurn(
       // One reachability rule: a bot is never told about a peer that coordinate_bots would refuse.
       const sectionPeers = personalReach.peers(store.bots, bot, threadId);
       if (agentsMounted) {
-        const managedWindow = wants === "local" && !opts?.origin && !opts?.app && !opts?.userMessage && !commsDepth && !opts?.coordination &&
-          managedWindowAllowed({ botId: bot.id, threadId, generation: dispatchClaimId });
+        const managedWindow = wants === "local" && !opts?.origin && !opts?.app && !opts?.userMessage && !commsDepth && !opts?.coordination && managedWindowAllowed({ botId: bot.id, threadId, generation: dispatchClaimId });
         integrations.agents = agentsIntegration(bot.id, threadId, commsDepth, skillAuthoring, dispatchClaimId, opts?.coordination?.id, worksInWorkspace, opts?.automationSource !== undefined, managedWindow);
       }
       if (instance.adapter.capabilities.hooks === true && hooksEnabled()) {
@@ -12794,13 +12767,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           throw Object.assign(new Error(TURN_ENDED_REFUSAL), { status: 401 });
         }
       };
-      if (method === "POST" && path === MANAGED_WINDOW_PATH) {
-        const allowed = () => internalCapability.managedWindow === true && internalCapability.depth === 0 && !internalCapability.roomHandoffId &&
-          internalCapabilityIsActive(internalCapability) && managedWindowAllowed(internalCapability);
-        const body = await readInternalBody();
-        const result = await managedWindows.call(internalCapability, body, allowed, turnCallSignals.signal(internalCapability, res));
-        return json(res, result.status, result.body);
-      }
+      if (method === "POST" && path === MANAGED_WINDOW_PATH) { const allowed = () => internalCapability.managedWindow === true && internalCapability.depth === 0 && !internalCapability.roomHandoffId && internalCapabilityIsActive(internalCapability) && managedWindowAllowed(internalCapability); const body = await readInternalBody(); const result = await managedWindows.call(internalCapability, body, allowed, turnCallSignals.signal(internalCapability, res)); return json(res, result.status, result.body); }
       const botFolders = async () => ({ roots: messageFileRootsForThread(internalSender.id, internalCapability.threadId).filter((root) => root !== ATTACHMENTS_DIR), vmWorkspace: (await attachmentVmForTurn(internalCapability))?.workspaceDir ?? null }); if (await lentMcp.route({ method, path, req, res, json, turn: internalCapability, readBody: readInternalBody }) !== PASS || await internalToolRoutes({ method, path, url, res, json, botId: internalSender.id, threadId: internalCapability.threadId, readBody: readInternalBody, folders: botFolders, requireActive: requireActiveInternalCapability }) !== PASS || await waitRoutes({ method, path, res, json, botId: internalSender.id, threadId: internalCapability.threadId, readBody: readInternalBody, ...waitTurnChecks(internalCapability, internalSender) }) !== PASS || await teamMessages.internal({ method, path, res, json, botId: internalSender.id, threadId: internalCapability.threadId, readBody: readInternalBody }) !== PASS || await devsReports.internal({ method, path, res, json, botId: internalSender.id, threadId: internalCapability.threadId, readBody: readInternalBody }) !== PASS || (computerAsks && await computerAsks.internal({ method, path, res, json, turn: internalCapability, readBody: readInternalBody }) !== PASS) || await cloudComputerResets.internal({ method, path, res, json, sender: internalSender, threadId: internalCapability.threadId, readBody: readInternalBody }) !== PASS || await meetingsHost.internal({ method, path, res, json, readBody: readInternalBody, bot: internalSender, threadId: internalCapability.threadId, active: () => internalCapabilityIsActive(internalCapability) }) !== PASS || await imageTools.internal({ method, path, res, json, readBody: readInternalBody, folders: botFolders, threadId: internalCapability.threadId, requireActive: requireActiveInternalCapability, personTurn: turnOrigin(internalCapability).kind === "user" || (Boolean(roomRun(internalCapability.generation)?.requestMessageId) && guestDrivenTurns.get(internalCapability.threadId) !== internalCapability.generation) }) !== PASS || await share.tool({ method, path, res, json, readBody: readInternalBody, bot: internalSender, threadId: internalCapability.threadId, roots: messageFileRootsForThread(internalSender.id, internalCapability.threadId).filter((root) => root !== ATTACHMENTS_DIR), actsForAdmin: teamConnections.actsForAdmin(internalCapability.threadId, internalCapability.generation), githubPerson: teamConnections.turnPerson(internalCapability.threadId, internalCapability.generation), actingName: CLOUD_TEAM ? teamHost.personName(actingPeople.requester(internalCapability.threadId, internalCapability.generation)) : undefined, personMessage: turnOrigin(internalCapability).kind === "user" ? store.messagesFor(internalCapability.threadId).find((line) => line.role === "user" && line.id === (directRequestOwners.get(internalCapability.threadId)?.messageId ?? roomRun(internalCapability.generation)?.requestMessageId))?.text ?? null : null, post: (text, template) => { const source = connectorThread(internalSender.id, internalCapability.threadId); return source ? store.appendMessage(internalCapability.threadId, { role: "bot", kind: "text", text, template, ...(source.group ? { from: { botId: internalSender.id, name: internalSender.name, color: internalSender.color } } : {}) }).id : null; } }) !== PASS) return; const callSignal = turnCallSignals.signal(internalCapability, res); if (await publishedPages.internal({ method, path, res, json, botId: internalSender.id, threadId: internalCapability.threadId, readBody: readInternalBody, requireActive: requireActiveInternalCapability, signal: callSignal, folders: botFolders, post: (text, publishedPage, bundle) => { const source = connectorThread(internalSender.id, internalCapability.threadId); return !source ? null : (bundle && publishedPages.show({ threadId: internalCapability.threadId, card: publishedPage, bundle, bot: internalSender })) || store.appendMessage(internalCapability.threadId, { role: "bot", kind: "text", text, publishedPage, ...(source.group ? { from: { botId: internalSender.id, name: internalSender.name, color: internalSender.color } } : {}) }).id; } }) !== PASS) return;
       const delegatedThisTurn = (taskId: string) => {
         (internalCapability.delegatedThisTurn ??= new Set()).add(taskId);
@@ -15193,8 +15160,7 @@ const gracefulShutdown = createGracefulShutdown({
       skillReview.stop();
       webhookIngress?.server.close(); webhookIngress?.socketServer?.close();
       tunnelListener?.close(); void tailnetShare.close(); phoneRelay?.stop(); stopCloudHomeConnectedApps();
-    },
-    () => managedWindows.shutdown(),
+    }, () => managedWindows.shutdown(),
     () => phoneScreen.closeAll(),
     async () => { await managedDesktop.close(); await registry.disposeAll(); },
     async () => { await dataEngine.closeAll().catch((error) => console.warn("data: close failed", error)); },

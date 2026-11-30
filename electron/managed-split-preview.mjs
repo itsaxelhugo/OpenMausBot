@@ -45,7 +45,7 @@ function workArea(screen, display) {
     x + width <= target.x + 1920 && y + height <= target.y + 1080 ? match.workArea : null;
 }
 
-export function createManagedSplitPreview({ createWindow, screen }) {
+export function createManagedSplitPreview({ createWindow, screen, app }) {
   const panels = new Map();
   const close = (display) => {
     const entry = panels.get(display);
@@ -60,6 +60,7 @@ export function createManagedSplitPreview({ createWindow, screen }) {
       else win.setBounds(bounds);
     }
   };
+  if (app) void app.whenReady().then(() => { screen.on("display-removed", displaysChanged); screen.on("display-metrics-changed", displaysChanged); });
 
   return {
     receive(owner, message) {
