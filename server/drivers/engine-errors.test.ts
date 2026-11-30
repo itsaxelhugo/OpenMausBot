@@ -46,6 +46,16 @@ describe("engineFailureMessage", () => {
     }
   });
 
+  it("names a request carrying more images than the model accepts, and never lets a plain retry repeat it", () => {
+    const raw = "Internal error: Too many images in request: 31 > 30 (session/prompt, service: session, APIError)";
+    expect(engineFailureKind(raw)).toBe("image_count");
+    const message = plainFailureMessage("OpenCode", raw);
+    expect(message).toContain("more images");
+    expect(message).toMatch(/fresh conversation/);
+    expect(classifyError({ text: raw })).toEqual({ transient: false, reason: "invalid_request" });
+    expect(classifyError({ text: message }).transient).toBe(false);
+  });
+
   it("leaves a failure it does not know to the caller, whose text stays as it was", () => {
     expect(engineFailureMessage("Grok", "Internal error: could not change mode")).toBeNull();
     expect(engineFailureMessage("Grok", "Grok could not confirm its MCP catalog in time. No prompt was sent.")).toBeNull();

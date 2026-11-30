@@ -3,6 +3,13 @@ import { describe, expect, it } from "vitest";
 import { BACKOFF_BASE_MS, RETRY_MAX_ATTEMPTS, classifyError, computeBackoff, mayResendTurn } from "./retry.ts";
 
 describe("classifyError", () => {
+  it("reads OpenCode's own ServeError as a transient server problem, so the turn retries instead of ending on exit 1", () => {
+    for (const text of [
+      "OpenCode exited 1 before the prompt result: Error: Unexpected error | ServeError",
+      "Unexpected error | ServeError",
+    ]) expect(classifyError({ text }), text).toEqual({ transient: true, reason: "server_error" });
+  });
+
   it("does not retry a provider safety block even inside a 503 or rate-limit error", () => {
     for (const text of ["HTTP 503: blocked by our safety systems", "429: safety monitoring paused this task"]) {
       expect(classifyError({ text })).toEqual({ transient: false, reason: "provider_safety" });

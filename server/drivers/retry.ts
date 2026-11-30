@@ -36,6 +36,10 @@ const TRANSIENT_PATTERNS: Array<{ pattern: RegExp; reason: TransientReason }> = 
   { pattern: /\b(?:429|rate.?limit|too many requests)\b/i, reason: "rate_limited" },
   { pattern: /\boverloaded\b|\bcapacity\b/i, reason: "overloaded" },
   { pattern: /\b5\d{2}\b|\binternal server error\b|\binternal service failure\b|\bServiceUnavailableError\b|\bbad gateway\b|\bservice unavailable\b/i, reason: "server_error" },
+  // OpenCode 2.3.2's own daemon fails a turn by exiting 1 with `Error: Unexpected error | ServeError` on stderr and no
+  // HTTP status; the tail reaches us as "<engine> exited 1 before the prompt result: … | ServeError". A transient
+  // provider-internal failure, so a retry (and failover) handles it instead of a terminal exit.
+  { pattern: /\bunexpected error\b[^\n]*\|\s*serveerror\b|\bserveerror\b/i, reason: "server_error" },
   // Codex's ChatGPT workspace routing lookup (codex-cli 0.160); only its "unauthorized" variant is a sign-in problem.
   { pattern: /\bworkspace routing discovery (?:failed|timed out)\b/i, reason: "server_error" },
   {
@@ -66,6 +70,9 @@ const TERMINAL_PATTERNS: Array<{ pattern: RegExp; reason: TerminalReason }> = [
     reason: "auth",
   },
   // every terminal pattern is read before the transient 429 one
+  // A request carrying more images than the model accepts: a plain retry resends the identical oversized request, so
+  // it must never read as transient (OpenCode's "Too many images in request: 31 > 30").
+  { pattern: /\btoo many images in (?:the )?request\b|\bmaximum (?:number of )?images\b|\bimages? (?:exceed|over) (?:the )?(?:max|limit)\b/i, reason: "invalid_request" },
   { pattern: USAGE_LIMIT, reason: "quota" },
   { pattern: /\b402\b|\bquota\b|\bbilling\b|\bsubscription\b/i, reason: "quota" },
   { pattern: /\bmodel not found\b|\bunknown model\b|\bdoes not exist for model\b|\bunsupported model\b/i, reason: "unknown_model" },
