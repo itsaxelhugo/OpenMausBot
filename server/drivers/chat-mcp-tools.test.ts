@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { augmentedPath } from "../env-path.ts";
 import { MESSAGE_FILE_MAX_BYTES } from "../message-file.ts";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { ChatMcpClient, ChatToolSessionError, SAVED_RESULTS_FOLDER, SAVED_RESULTS_KEPT, agentsStartupMs, chatMcpEnvironment, chatToolNotices, closeAllComputerTransports, closeComputerTransport, computerTransportKey, directServers, joinLateChatTools, mcpStartupMs, mountChatTools, trimmedToolsNotice, type ChatToolDefinition, type ChatToolSession } from "./chat-mcp-tools.ts";
+import { ChatMcpClient, ChatToolSessionError, SAVED_RESULTS_FOLDER, SAVED_RESULTS_KEPT, agentsStartupMs, chatMcpEnvironment, chatToolNotices, directServers, joinLateChatTools, mcpStartupMs, mountChatTools, trimmedToolsNotice, type ChatToolDefinition, type ChatToolSession } from "./chat-mcp-tools.ts";
+import { closeAllComputerTransports, closeComputerTransport, computerTransportKey } from "./computer-transport.ts";
 import { EXECUTOR_LIKE_TOOLS } from "../testing/executor-like-tools.ts";
 import type { ToolScope } from "../../shared/tool-scope.ts";
 import type { SendTurnInput } from "../contracts.ts";
@@ -1808,7 +1809,7 @@ describe("persistent computer transport", () => {
     expect(computerTransportKey({ botId: "bot-a" })).toBeUndefined();
     expect(computerTransportKey({ conversation: "thread-1" })).toBeUndefined();
     // A re-pointed host computer (a rebuilt generation) never reuses the old transport key.
-    expect(a).not.toBe(computerTransportKey({ botId: "bot-a", conversation: "thread-1" }, { command: "/other", args: ["mcp"], env: {} }));
+    expect(a).not.toBe(computerTransportKey({ botId: "bot-a", conversation: "thread-1", descriptor: { command: "/other", args: ["mcp"], env: {} } }));
   });
 
   it("reuses one computer child across two turns of a bot, and starts a fresh one for another bot", async () => {
@@ -1817,7 +1818,7 @@ describe("persistent computer transport", () => {
     const two = fixture();
     const turnA = new AbortController(), turnB = new AbortController(), other = new AbortController();
     controllers.push(turnA, turnB, other);
-    const keyA = computerTransportKey({ botId: "bot-a", conversation: "t" }, one.server)!;
+    const keyA = computerTransportKey({ botId: "bot-a", conversation: "t", descriptor: one.server })!;
 
     const first = await mountTurn({ localComputer: one.server }, turnA.signal, { conversation: "t", botId: "bot-a" });
     await first.close();
