@@ -344,8 +344,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
   const startedAt: Array<ChatMcpClient | undefined> = [];
   let closed = false;
   let closing: Promise<void> | undefined;
-  /** True when this turn mounted the bot's shared computer transport, which `close` releases rather than kills. */
-  let persisted = false;
+  let sharedClient: ChatMcpClient | undefined;
   /** The key naming this bot's one conversation's shared computer transport (see computerTransportKey), or undefined. */
   const persistentKey = computerTransportKey({ botId: options.botId, conversation: options.conversation, descriptor: integrations?.localComputer });
   const close = (): Promise<void> => {
@@ -354,7 +353,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
     signal.removeEventListener("abort", cancel);
     // The shared computer transport is not in `clients`: it survives this turn. Schedule its idle close so a bot that
     // gets no further turn still releases its cua-driver child; a turn before then reuses the same transport.
-    if (persisted && persistentKey !== undefined) idleComputerClient(persistentKey);
+    if (sharedClient && persistentKey !== undefined) idleComputerClient(persistentKey);
     closing = Promise.allSettled(clients.map((client) => client.close())).then((results) => {
       if (results.some((result) => result.status === "rejected")) throw new ChatToolSessionError("MCP server shutdown could not be confirmed; execution outcome may be uncertain");
     });
@@ -366,9 +365,8 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
    * broken child is dropped from the registry and the next turn builds a fresh one instead of reusing it. */
   const retireClient = (client: ChatMcpClient | undefined): Promise<void> => {
     if (!client) return Promise.resolve();
-    if (persisted && client.isPersistent && persistentKey !== undefined) closeComputerTransport(persistentKey);
-    else void client.retire().catch(() => {});
-    return Promise.resolve();
+    if (client === sharedClient && persistentKey !== undefined) return closeComputerTransport(persistentKey, client);
+    return client.retire().catch(() => {});
   };
   const definitions: ChatToolDefinition[] = [];
   const registered = new Map<string, RegisteredTool>();
@@ -542,7 +540,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
       // stays usable; every other server starts fresh each turn. The shared child is closed on teardown, not here.
       const shared = persistentKey !== undefined && descriptor === integrations?.localComputer;
       const client = shared ? persistentComputerClient(persistentKey, () => new ChatMcpClient(descriptor, true, index >= builtIns)) : new ChatMcpClient(descriptor, computerUse, index >= builtIns);
-      if (shared) persisted = true; else clients.push(client);
+      if (shared) sharedClient = client; else clients.push(client);
       started.set(name, client);
       startedAt[index] = client;
       const computer = descriptor === integrations?.localComputer;

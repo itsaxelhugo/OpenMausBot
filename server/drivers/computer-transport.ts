@@ -34,18 +34,20 @@ const computerTransports = new Map<string, PersistentComputerTransport>();
 export function closeAllComputerTransports(): void {
   // closeComputerTransport deletes from the map, so drain by taking a key at a time rather than iterating live.
   for (let key = computerTransports.keys().next().value; key !== undefined; key = computerTransports.keys().next().value) {
-    closeComputerTransport(key);
+    void closeComputerTransport(key);
   }
 }
 
 /** Closes one shared computer transport for good (bot/conversation teardown, or app quit through closeAllComputerTransports). */
-export function closeComputerTransport(key: string, client?: PersistentTransportClient): void {
+export function closeComputerTransport(key: string, expectedClient?: PersistentTransportClient): Promise<void> {
   const held = computerTransports.get(key);
-  if (!held || (client && held.client !== client)) return;
-  computerTransports.delete(key);
-  if (held.idle) clearTimeout(held.idle);
-  // retire() forces the real kill even though the client is marked persistent, so teardown never just detaches.
-  void held.client.retire().catch(() => {});
+  const client = expectedClient ?? held?.client;
+  if (!client) return Promise.resolve();
+  if (held?.client === client) {
+    computerTransports.delete(key);
+    if (held.idle) clearTimeout(held.idle);
+  }
+  return client.retire().catch(() => {});
 }
 
 /** The shared transport for `key`, created once by `create` and reused. The turn that mounts it reuses the same
@@ -57,7 +59,7 @@ export function persistentComputerClient<T extends PersistentTransportClient>(ke
     if (existing.idle) { clearTimeout(existing.idle); existing.idle = undefined; }
     return existing.client as T;
   }
-  if (existing) closeComputerTransport(key);
+  if (existing) void closeComputerTransport(key);
   const client = create();
   client.markPersistent();
   computerTransports.set(key, { client });
@@ -69,7 +71,7 @@ export function idleComputerClient(key: string): void {
   const held = computerTransports.get(key);
   if (!held) return;
   if (held.idle) clearTimeout(held.idle);
-  held.idle = setTimeout(() => closeComputerTransport(key), COMPUTER_TRANSPORT_IDLE_MS);
+  held.idle = setTimeout(() => { void closeComputerTransport(key); }, COMPUTER_TRANSPORT_IDLE_MS);
   held.idle.unref?.();
 }
 
