@@ -94,14 +94,14 @@ it("authenticates the private route before discovery and initializes its child o
   }, { url: gate, token: "fixture-control-capability" });
   const turn: SendTurnInput = { botId: "bot", threadId: "thread", text: "fixture", integrations: { localComputer: computer } } as SendTurnInput;
   const mount = () => stdio(acpMcpServers(turn)[0]!);
-  const post = async (method: string, token?: string, params?: unknown) => {
+  const post = async (method: string, token?: string, params?: unknown, beforeBody?: () => void) => {
     const req = new IncomingMessage(new Socket());
     if (token) req.headers.authorization = token;
     let reply: { status: number; body: unknown } | undefined;
     await ownMcpHttpRoutes({ req, res: new ServerResponse(req), url, path: url.pathname,
       method: "POST", auth: { kind: "loopback", scopes: [] },
       json: (_res, status, body) => { reply = { status, body }; },
-      readBody: async () => ({ jsonrpc: "2.0", id: 1, method, params }),
+      readBody: async () => { beforeBody?.(); return { jsonrpc: "2.0", id: 1, method, params }; },
     });
     return reply;
   };
@@ -126,6 +126,8 @@ it("authenticates the private route before discovery and initializes its child o
     });
     turnActive = true;
     expect(mount()).toEqual(a);
+    expect(await post("tools/call", token, { name: "use_label", arguments: label }, () => endAcpComputerTurn(turn.threadId)))
+      .toMatchObject({ body: { result: { isError: true } } });
     expect((await post("initialize", token))?.status).toBe(200);
     expect(await post("tools/list", token)).toEqual(first);
     expect(await post("tools/call", token, { name: "use_label", arguments: label })).toMatchObject({
@@ -261,7 +263,6 @@ it("keeps an ACP local computer's labels across relay exits and isolates the sam
     expect(replaced.structuredContent.pid).not.toBe(created.structuredContent.pid);
     await replacement.close();
     expect(gateRequests).toEqual(Array(5).fill(`Bearer ${controlToken}`));
-
   } finally {
     for (const relay of relays) relay.stop();
     dropAcpComputerLeases();
