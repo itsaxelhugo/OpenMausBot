@@ -5,6 +5,9 @@
 // with "session is not available to this transport". Keeping ONE transport per bot+conversation alive across turns fixes
 // that app-side, without a driver change. Isolation is the key: it names one bot's one conversation, so a label stays
 // scoped to its owner and no two bots share a transport.
+import { createHash } from "node:crypto";
+import type { SendTurnInput } from "../contracts.ts";
+import { SPAWNED_PROXIES } from "../proxy-paths.ts";
 import { hostComputerKey } from "./chat-host-computer.ts";
 
 /** The transport contract this module needs from a chat MCP client (satisfied by ChatMcpClient). */
@@ -36,9 +39,9 @@ export function closeAllComputerTransports(): void {
 }
 
 /** Closes one shared computer transport for good (bot/conversation teardown, or app quit through closeAllComputerTransports). */
-export function closeComputerTransport(key: string): void {
+export function closeComputerTransport(key: string, client?: PersistentTransportClient): void {
   const held = computerTransports.get(key);
-  if (!held) return;
+  if (!held || (client && held.client !== client)) return;
   computerTransports.delete(key);
   if (held.idle) clearTimeout(held.idle);
   // retire() forces the real kill even though the client is marked persistent, so teardown never just detaches.
@@ -50,10 +53,11 @@ export function closeComputerTransport(key: string): void {
  * teardown or after COMPUTER_TRANSPORT_IDLE_MS without a turn, never between two turns of the same bot. */
 export function persistentComputerClient<T extends PersistentTransportClient>(key: string, create: () => T): T {
   const existing = computerTransports.get(key);
-  if (existing) {
+  if (existing?.client.isPersistent) {
     if (existing.idle) { clearTimeout(existing.idle); existing.idle = undefined; }
     return existing.client as T;
   }
+  if (existing) closeComputerTransport(key);
   const client = create();
   client.markPersistent();
   computerTransports.set(key, { client });
@@ -71,11 +75,29 @@ export function idleComputerClient(key: string): void {
 
 /** The identity a computer transport is keyed by: the bot, the conversation, and the host-computer descriptor (a rebuilt
  * generation is a different computer, so a stale child is never reused for it). */
-export interface ComputerTransportIdentity { botId?: string; conversation?: string; descriptor?: { command: string; args: string[]; env: Record<string, string> } }
+type Computer = NonNullable<NonNullable<SendTurnInput["integrations"]>["localComputer"]>;
+export interface ComputerTransportIdentity { botId?: string; conversation?: string; descriptor?: Computer }
+
+export function localComputerControlOrigin(computer?: Computer): string | undefined {
+  if (computer?.scope !== "local-computer" || computer.command !== process.execPath
+      || computer.args.length !== 2 || computer.args[0] !== "--experimental-strip-types" || computer.args[1] !== SPAWNED_PROXIES.localComputer
+      || !computer.env.OMB_CUA_COMMAND || !computer.env.OMB_CONTROL_TOKEN) return undefined;
+  try {
+    const url = new URL(computer.env.OMB_CONTROL_URL ?? "");
+    if (url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
+        && url.pathname === "/api/internal/computer-control" && !url.username && !url.password && !url.hash) return url.origin;
+  } catch {}
+  return undefined;
+}
 
 /** The key naming one bot's one conversation's shared computer transport, or undefined when there is none (no
  * botId/conversation), in which case the computer mounts per turn as before. */
 export function computerTransportKey({ botId, conversation, descriptor }: ComputerTransportIdentity): string | undefined {
   if (!botId || !conversation) return undefined;
-  return JSON.stringify([botId, conversation, descriptor === undefined ? "" : hostComputerKey(descriptor)]);
+  const identity = descriptor && localComputerControlOrigin(descriptor)
+    ? [descriptor.command, descriptor.args, Object.entries(descriptor.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+      descriptor.platform, descriptor.generation, descriptor.scope]
+    : descriptor && hostComputerKey(descriptor);
+  const fingerprint = createHash("sha256").update(JSON.stringify(identity ?? null)).digest("hex");
+  return JSON.stringify([botId, conversation, fingerprint]);
 }

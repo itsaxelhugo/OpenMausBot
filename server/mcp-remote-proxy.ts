@@ -21,6 +21,7 @@ import {
   McpHttpError,
   McpRpcError,
   REMOTE_MCP_CONFIG_ENV,
+  REMOTE_MCP_STARTUP_MS,
   RemoteMcpClient,
   plainHttpProxyFetch,
   remoteMcpSpec,
@@ -34,6 +35,7 @@ import { capToolListResult, toolLimitFromEnv } from "./tool-count-limit.ts";
 import { readStdioLines } from "./stdio-lines.ts";
 import { textOnlyToolsFromEnv, withoutResultImages } from "./mcp-text-only.ts";
 import { APP_EXTENSION_KEY } from "../shared/app.ts";
+import { LOCAL_COMPUTER_RELAY, OWN_MCP_HTTP_PATH } from "./routes/own-mcp-http-path.ts";
 
 type Json = Record<string, unknown>;
 function isRecord(value: unknown): value is Json {
@@ -89,6 +91,10 @@ const settings = privateSettings();
 let spec;
 try { spec = remoteMcpSpec(JSON.parse(settings.OMB_REMOTE_MCP_SERVER ?? "")); } catch {}
 if (!spec) fail("invalid remote MCP configuration");
+const endpoint = new URL(spec.url);
+const requestMs = process.platform === "win32" && spec.type === "http"
+  && ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)
+  && endpoint.pathname === `${OWN_MCP_HTTP_PATH}${LOCAL_COMPUTER_RELAY}` ? 50_000 : REMOTE_MCP_STARTUP_MS;
 
 /** A selection that cannot be read must never widen to all tools. */
 function directorySettings(raw: string | undefined): { server: string; scope: ToolScope | undefined } | undefined {
@@ -339,7 +345,7 @@ async function handle(message: Json): Promise<void> {
   const controller = new AbortController();
   pending.set(id, controller);
   // Engines keep their own tool-call deadline (Gemini CLI and Qwen Code wait ten minutes) and cancel through this proxy.
-  const deadline = message.method !== "tools/call" ? 30_000 : directory ? 120_000 : undefined;
+  const deadline = message.method !== "tools/call" ? requestMs : directory ? 120_000 : undefined;
   const signal = deadline === undefined ? controller.signal : AbortSignal.any([controller.signal, AbortSignal.timeout(deadline)]);
   try {
     const result = directory ? await directed(message, signal) : await upstream(message.method, message.params, signal);

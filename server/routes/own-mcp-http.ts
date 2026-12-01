@@ -7,12 +7,13 @@ import type { IncomingHttpHeaders, ServerResponse } from "node:http";
 
 import { agentsMcp } from "../drivers/agents-mcp.ts";
 import { AGENTS_MCP_ENV } from "../drivers/agents-mcp-env.ts";
+import { acpComputerRelay } from "../drivers/acp-local-computer.ts";
 import type { Json } from "../drivers/agents-client.ts";
 import { failure, harnessMcpRequest, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, parseHarnessMcpKind, type RpcId } from "../harness-mcp-request.ts";
 import { parseToolLimit, TOOL_LIMIT_HEADER } from "../tool-count-limit.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./pass.ts";
 
-import { AGENTS_ENV_HEADER, OWN_MCP_HTTP_PATH, TOOL_SHARE_HEADER } from "./own-mcp-http-path.ts";
+import { AGENTS_ENV_HEADER, LOCAL_COMPUTER_RELAY, OWN_MCP_HTTP_PATH, TOOL_SHARE_HEADER } from "./own-mcp-http-path.ts";
 
 /** As each stdio proxy allows (harness-mcp-proxy.ts). */
 const MAX_PENDING = 16;
@@ -50,7 +51,7 @@ export function createOwnMcpHttpRoutes(options: { keepaliveMs?: number; maxPendi
   return async function ownMcpHttpRoutes({ req, res, path, method, json, readBody }: RouteContext): ReturnType<RouteHandler> {
     if (!path.startsWith(OWN_MCP_HTTP_PATH)) return PASS;
     const name = path.slice(OWN_MCP_HTTP_PATH.length);
-    const kind = name === "agents" ? "agents" : parseHarnessMcpKind(name);
+    const kind = name === "agents" || name === LOCAL_COMPUTER_RELAY ? name : parseHarnessMcpKind(name);
     if (!kind) return json(res, 404, { error: "no such MCP server" });
     // No stream to open on its own and no session to end: a client falls back to request and response.
     if (method !== "POST") {
@@ -60,21 +61,29 @@ export function createOwnMcpHttpRoutes(options: { keepaliveMs?: number; maxPendi
     }
     const token = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1];
     if (!token) return json(res, 401, { error: "unauthorized" });
+    const relay = kind === LOCAL_COMPUTER_RELAY ? acpComputerRelay(token) : undefined;
+    if (kind === LOCAL_COMPUTER_RELAY && !relay) return json(res, 401, { error: "unauthorized" });
     const body = await readBody(req, MAX_INPUT_BYTES);
     const harness = `http://127.0.0.1:${req.socket.localPort}/`;
-    const answer: (frame: Json) => Promise<unknown> = kind === "agents"
-      ? agentsMcp(agentsEnv(req.headers, token, harness.slice(0, -1)))
+    const abort = relay ? new AbortController() : undefined;
+    if (abort) {
+      if (res.destroyed) return;
+      res.once("close", () => { if (!res.writableEnded) abort.abort(); });
+    }
+    const answer: (frame: Frame) => Promise<unknown> = kind === LOCAL_COMPUTER_RELAY
+      ? (frame) => relay!.answer(frame, abort!.signal)
+      : kind === "agents" ? agentsMcp(agentsEnv(req.headers, token, harness.slice(0, -1))) as (frame: Frame) => Promise<Json | undefined>
       : (frame) => harnessMcpRequest(frame, { url: harness, token, kind, toolLimit: parseToolLimit(req.headers[TOOL_LIMIT_HEADER]),
         schemaProfile: req.headers[TOOL_SHARE_HEADER] });
     const frames: Frame[] = Array.isArray(body) ? body : [body as Frame];
-    const key = `${kind}\0${token}`;
+    const key = relay?.key ?? `${kind}\0${token}`;
 
     const run = async (frame: Frame): Promise<unknown> => {
       const id = isRequest(frame) ? frame!.id ?? null : null;
       if ((pending.get(key) ?? 0) >= maxPending) return isRequest(frame) ? failure(id, frame!.method, `Too many pending ${kind} requests.`) : undefined;
       pending.set(key, (pending.get(key) ?? 0) + 1);
       try {
-        const reply = await answer(frame as Json) as { result?: { protocolVersion?: unknown } } | undefined;
+        const reply = await answer(frame) as { result?: { protocolVersion?: unknown } } | undefined;
         // The version the client asked for: these servers answer the same way in every version.
         const asked = (frame?.params as { protocolVersion?: unknown } | undefined)?.protocolVersion;
         if (frame?.method === "initialize" && typeof asked === "string" && reply?.result) reply.result.protocolVersion = asked;
