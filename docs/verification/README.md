@@ -215,6 +215,11 @@ The [page health and recorded browser steps check](browser-steps.md) drives the
 real engine against a fixture page with failing requests and page errors, and
 reads the recorded steps back through the server.
 
+The [macOS managed-window pilot recipe](managed-window-pilot.md) uses a Layar
+stand-in to check two concurrent bot windows, turn-scoped access, and cleanup
+through the authenticated tool route in a disposable loopback fixture. The
+recipe also covers checking physical visibility and focus on a test display.
+
 The [Local VM resume fixture](local-vm-resume.md) checks idle stop, restart
 recovery, guarded resume and the stopped-to-ready Computer panel flow.
 

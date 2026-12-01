@@ -36,6 +36,7 @@ export interface CatalogProfile {
   /** This server can give a bot a Local VM: a supported container runtime is installed on the host.
    * Absent means it can. */
   localVm?: boolean;
+  managedWindow?: boolean;
   /** A room's thread: the wait tools are not mounted, since a room holds no wait. */
   room?: boolean;
   imageGeneration?: boolean;
@@ -66,6 +67,7 @@ export function catalogProfileFromEnv(env: NodeJS.ProcessEnv): CatalogProfile {
     mausbot: env.OMB_MAUSBOT === "1",
     computerSelection: env.OMB_COMPUTER_SELECTION === "1",
     localVm: env.OMB_LOCAL_VM !== "0",
+    managedWindow: env.OMB_MANAGED_WINDOW === "1",
     room: env.OMB_ROOM === "1",
     imageGeneration: env.OMB_IMAGE_GENERATION === "1",
     meetings: env.OMB_MEETINGS === "1",
