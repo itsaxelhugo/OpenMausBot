@@ -105,7 +105,7 @@ export function createSplitHost(options: HostOptions): SplitHost & { slotScript(
         validate(await run(["shot", label, png, `--tab=${window}`]));
         if ((await stat(png)).size > 8_000_000) return;
         await new Promise<void>((resolve, reject) => {
-          execFile("/usr/bin/sips", ["-Z", "320", "-s", "format", "jpeg", "-s", "formatOptions", "60", png, "--out", jpg], { timeout: 3_000 }, (error) => error ? reject(error) : resolve());
+          execFile("/usr/bin/sips", ["-Z", "320", "-s", "format", "jpeg", "-s", "formatOptions", "60", png, "--out", jpg], { timeout: 3_000, windowsHide: true }, (error) => error ? reject(error) : resolve());
         });
         const data = await readFile(jpg);
         if (data.length <= 64_000 && data[0] === 0xff && data[1] === 0xd8) return data.toString("base64");

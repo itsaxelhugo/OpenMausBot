@@ -134,7 +134,7 @@ function localLayar(install: string, adaptive: boolean): Layar {
     return environment;
   };
   const run = (file: string, args: string[], timeout: number, slotScript?: string) => new Promise<string>((resolve, reject) => {
-    execFile(file, args, { env: { ...pilotEnv(), ...(slotScript ? { LAYAR_UJI_SLOT: slotScript } : {}) }, timeout, killSignal: "SIGKILL", maxBuffer: 32_768 }, (error, stdout) => {
+    execFile(file, args, { env: { ...pilotEnv(), ...(slotScript ? { LAYAR_UJI_SLOT: slotScript } : {}) }, timeout, killSignal: "SIGKILL", maxBuffer: 32_768, windowsHide: true }, (error, stdout) => {
       if (error && (error.code !== 1 || file !== executable)) reject(new Error("Layar command failed"));
       else resolve(stdout);
     });
