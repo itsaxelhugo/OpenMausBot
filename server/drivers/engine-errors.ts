@@ -41,8 +41,9 @@ const IMAGE_CONTENT = /\bmessages\.content\.type is invalid, allowed values: \[[
 /** A model given more images in one request than it accepts: OpenCode's provider layer answers session/prompt with
  * `Internal error: Too many images in request: 31 > 30 (session/prompt, service: session, APIError)`. Every one of
  * these pictures (a chat attachment or a screenshot a tool returned) is resent with the turn, so a plain retry
- * sends the same oversized request and fails the same way. */
-const IMAGE_COUNT = /\btoo many images in (?:the )?request\b|\bmaximum (?:number of )?images\b|\bimages? (?:exceed|over) (?:the )?(?:max|limit)\b/i;
+ * sends the same oversized request and fails the same way. The last alternative is this module's own plain message,
+ * so a routine reading it back knows a second start fails the same way. */
+const IMAGE_COUNT = /\btoo many images in (?:the )?request\b|\bmaximum (?:number of )?images\b|\bimages? (?:exceed|over) (?:the )?(?:max|limit)\b|\bmore images\b[^.]*\bthan this model accepts in one request\b/i;
 /** The model OpenCode 2.2.5 names in a no-route refusal ("Unsupported package for <id>: <package>", "Model unavailable:
  * <id>", "Cannot initialize <id>: …"); an id may hold a colon ("ollama-cloud/deepseek-v4.1-flash:1017"). */
 const NO_ROUTE_MODEL = /\b(?:Unsupported package for|Variant unavailable for|Cannot initialize|Model unavailable:) (\S+?)[:.]?(?=\s|$)/i;

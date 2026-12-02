@@ -118,6 +118,11 @@ describe("classifyRoutineFailure", () => {
     // A model its engine has no route to fails the same way every time, raw or in the plain words the person sees.
     ["Internal error: Unsupported package for chutes/deepseek-ai/DeepSeek-V4.1-Flash-1017: unknown (session/prompt, service: session, provider.no-route)", { stopReason: "rpc_error" }, { kind: "final" }],
     ["OpenCode can't use the model chutes/deepseek-ai/DeepSeek-V4.1-Flash-1017 here, so choose another model for this bot.", { stopReason: "rpc_error" }, { kind: "final" }],
+    // Too many images resends the same oversized request, raw or in plain words: never retried. OpenCode's own
+    // ServeError exit is a temporary provider fault: one retry.
+    ["Internal error: Too many images in request: 31 > 30 (session/prompt, service: session, APIError)", { stopReason: "rpc_error" }, { kind: "final" }],
+    ["OpenCode refused this turn because it carried more images (a chat attachment or a screenshot a tool returned) than this model accepts in one request, so nothing ran. A retry sends the same request and fails the same way. Start a fresh conversation, or remove some images before retrying.", {}, { kind: "final" }],
+    ["OpenCode exited 1 before the prompt result: Error: Unexpected error | ServeError", {}, { kind: "retry", cause: "provider" }],
     [CAPPED, {}, { kind: "final" }],
     ["Model-call limit reached before a final answer", {}, { kind: "final" }],
     ["The bot repeated the same call 6 times, so it was stopped", { cause: "cap" }, { kind: "final" }],
