@@ -420,7 +420,7 @@ import {
 } from "./system-prompt.ts";
 import { shellTimeoutHookResult } from "./shell-timeout-hint.ts";
 import { spillToolResult } from "./tool-result-spill.ts";
-import { gatedLocalComputer } from "./local-computer.ts";
+import { gatedLocalComputer } from "./local-computer.ts"; import { checkAcpComputerCapability, dropAcpComputerLeases, endAcpComputerTurn } from "./drivers/acp-local-computer.ts"; import { closeAllComputerTransports } from "./drivers/computer-transport.ts";
 import { desktopComputer, thisComputerNotReadyError } from "./desktop-computer.ts";
 import { askToUseYourComputer, cancelYourComputerAsks, claimWithYourComputerConsent, dismissStaleYourComputerCards, yourComputerCallFrom, yourComputerWaiting, type YourComputerBus } from "./your-computer-consent.ts";
 import { createComputerAsksHost } from "./host/computer-asks-host.ts";
@@ -1611,7 +1611,7 @@ const MAX_CREATED_BOTS_PER_TURN = 4;
 const MAX_CREATED_BOT_INSTRUCTIONS = 4_000;
 // Only an orphan backstop: normal terminal paths revoke a capability synchronously.
 const INTERNAL_CAPABILITY_ORPHAN_MS = 30 * 24 * 60 * 60_000;
-const internalCapabilities = new Map<string, InternalCapability>(); const lateToolResults = createLateToolResults();
+const internalCapabilities = new Map<string, InternalCapability>(); const lateToolResults = createLateToolResults(); checkAcpComputerCapability(({ botId, threadId }, token) => { const capability = internalCapabilities.get(token); return capability?.kind === "computer" && capability.botId === botId && capability.threadId === threadId && internalCapabilityIsActive(capability); });
 const activeInternalGenerationByThread = new Map<string, string>();
 const turnCallSignals = createTurnCallSignals(internalCapabilityIsActive);
 const internalGenerationByProviderTurn = new ProviderTurnGenerationRegistry();
@@ -1703,7 +1703,7 @@ function revokeInternalCapabilityGeneration(threadId: string, generation: string
   endForeignTurns(threadId, generation);
   if (guestDrivenTurns.get(threadId) === generation) guestDrivenTurns.delete(threadId);
   for (const [token, capability] of internalCapabilities) if (capability.threadId === threadId && capability.generation === generation) { if (capability.kind === "hooks") lateToolResults.generationRevoked(generation, { threadId, botId: capability.botId, token }); internalCapabilities.delete(token); }
-  if (activeInternalGenerationByThread.get(threadId) === generation) activeInternalGenerationByThread.delete(threadId);
+  if (activeInternalGenerationByThread.get(threadId) === generation) { activeInternalGenerationByThread.delete(threadId); endAcpComputerTurn(threadId); }
   internalGenerationByProviderTurn.deleteGeneration(threadId, generation);
   turnCallSignals.sweep();
 }
@@ -1721,7 +1721,7 @@ function revokeEarlierTurnCapabilities(threadId: string): void {
 /** Also retires the thread's bearers, so nothing that still holds one is honoured again. */
 function revokeInternalCapabilitiesForThread(threadId: string): void {
   revokeEarlierTurnCapabilities(threadId); lateToolResults.forgetThread(threadId);
-  sessionCredentials.delete(threadId); enginePrestart.drop(threadId);
+  sessionCredentials.delete(threadId); dropAcpComputerLeases(threadId); enginePrestart.drop(threadId);
 }
 
 function revokeAllInternalCapabilities(): void {
@@ -15088,7 +15088,7 @@ const gracefulShutdown = createGracefulShutdown({
       noteTurnsCutByShutdown(); signInTrace?.stopping();
       if (workspaceAccessTimer) clearInterval(workspaceAccessTimer);
       // Invalidate turn bearers before any cleanup reaches an await: child MCP processes and the listener may outlive it.
-      revokeAllInternalCapabilities();
+      revokeAllInternalCapabilities(); dropAcpComputerLeases(); closeAllComputerTransports();
       sharedComputers.close(); deviceLinks.close(); stopCloudTeamPolicy(); stopCloudTeamRoster();
       phones.close();
       sharedComputerControl.close();

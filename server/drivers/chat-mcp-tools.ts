@@ -1,23 +1,21 @@
 // Per-turn MCP transport for the Chat Completions runtime: approval is the caller's, and only
 // registered, schema-validated calls arrive here.
-import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, readdir, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
 import type { ValidateFunction } from "ajv";
-import { stripControlPlaneEnv } from "../config.ts";
 import type { SendTurnInput } from "../contracts.ts";
 import { cloudRole } from "../bot-box/detect.ts";
 import { redactSecretsInText } from "../redact.ts";
-import { MESSAGE_FILE_MAX_BYTES } from "../message-file.ts";
-import { augmentedPath } from "../env-path.ts";
-import { mcpCommandEnvironment } from "../mcp-environment.ts";
 import { cloudHomeConfigured } from "../cloud-home.ts";
-import { killCliTree, spawnCli } from "../procs.ts";
 import { AGENTS_TOOL_ALIASES } from "../../shared/agents-tool-names.ts";
 import { bridgedCallTarget, unbridgedServer } from "./agents-bridge.ts";
+import { closeComputerTransport, computerTransportKey, idleComputerClient, persistentComputerClient } from "./computer-transport.ts";
+import { ChatMcpClient, McpRequestRefused, STARTUP_MS } from "./chat-mcp-client.ts";
+export { ChatMcpClient, chatMcpEnvironment } from "./chat-mcp-client.ts";
+import { boundedText, savedOrBounded } from "./mcp-result-files.ts";
+export { SAVED_RESULTS_FOLDER, SAVED_RESULTS_KEPT } from "./mcp-result-files.ts";
 import { chatImage, type ChatImagePart } from "./chat-images.ts";
 import { CALL_TOOL, DESCRIBE_TOOL, SEARCH_TOOL, ToolDirectory, directoryCallTarget, isDirectoryTool, type CatalogTool, type DirectoryResult } from "../mcp-directory.ts";
-import { AppObserver, modelVisible, withUiExtension } from "../mcp-app-observer.ts";
+import { AppObserver } from "../mcp-app-observer.ts";
 import { appMountFor, mcpStdioServer } from "../mcp-gate-config.ts";
 import { REMOTE_MCP_STARTUP_MS, remoteMcpSpec } from "../mcp-http.ts";
 import { startCheckTimeout } from "../mcp-start-time.ts";
@@ -77,17 +75,12 @@ type RegisteredTool = { client: ChatMcpClient; server: string; launch: string; b
 function chatToolName(server: string, tool: string): string {
   return `${server}_${tool}`.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64) || "mcp_tool";
 }
-const STARTUP_MS = 8_000;
 /** A small Cloud home that is busy can take this long to load Node and a server's own imports. */
 const CLOUD_STARTUP_MS = 30_000;
 /** Windows starts each of the app's built-ins as its own Electron process, all at once, and scans each new executable first. */
 const WINDOWS_BUILT_IN_STARTUP_MS = 20_000;
 /** A turn can't run without the agents server, so a slow computer (an older Intel Mac) gets this long for it everywhere. */
 const AGENTS_STARTUP_MS = 20_000;
-const STARTUP_TIMED_OUT = "MCP startup timed out";
-const REQUEST_TIMED_OUT = "MCP request timed out; execution outcome may be uncertain";
-/** How much of a server's stderr is kept, and how much of its last line is ever shown. */
-const STDERR_TAIL_CHARS = 4_000, STDERR_LINE_CHARS = 300;
 /** Built-ins a turn can go on without, saying so. A turn can't run without the agents server, nor without a Local VM it
  * was given (mountChatTools `mustHave`). */
 const OPTIONAL_BUILT_INS: ReadonlySet<string> = new Set(["computer", "browser", "composio", OWN_APPS_SERVER, "data", "email", "device"]);
@@ -110,6 +103,9 @@ export interface ChatToolMountOptions {
   startupMs?: number;
   hostComputerMs?: number;
   conversation?: string;
+  /** The bot this turn belongs to. Together with `conversation` it keys this bot's shared computer transport, so a
+   * session label the bot created survives across its turns and no two bots share one transport. */
+  botId?: string;
   notice?: (line: { message: string; text: ServerText }) => void;
   background?: boolean;
   /** Started before the first request even with `background`: servers the conversation listed before, since a tool list
@@ -118,250 +114,17 @@ export interface ChatToolMountOptions {
   onSettled?: (server: string) => void;
 }
 const DEFAULT_CALL_MS = 10 * 60_000;
-const FRAME_BYTES = 2 * 1024 * 1024;
-const OUTPUT_BYTES = 50 * 1024;
 /** ask_user, which the runtime lists after the MCP tools. */
 const RUNTIME_TOOLS = 1;
-/** Past the limit a server is searched, not listed, so this only bounds what one server may offer. */
-const SERVER_TOOLS_MAX = 2_000;
 const DIRECTORY_SERVER = "mcp";
 const DIRECTORY_TOOL_COUNT = 3;
-const MAX_PAGES = 100;
 const SCHEMA_BYTES = 64 * 1024;
 const CATALOG_BYTES = 1024 * 1024;
-const MAX_FRAMES = 10_000;
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function aborted(): Error { return new Error("MCP operation cancelled"); }
-class McpRequestRefused extends Error {}
-
-/** The refusal text keeps the request's method and the server's error code — never its message, which is
- * the server's own text and may hold anything. */
-function mcpRefusalText(method: string | undefined, error: unknown): string {
-  const code = object(error) && typeof error.code === "number" && Number.isFinite(error.code) ? error.code : "?";
-  return `MCP request failed; inspect the configured integration (method ${method ?? "?"}, JSON-RPC code ${code})`;
-}
-
-/** A chat-runtime bot's tools never get the operator's control-plane secrets; the entry's own env is applied last. */
-export function chatMcpEnvironment(serverEnv: Record<string, string>, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...source, PATH: augmentedPath() };
-  stripControlPlaneEnv(env);
-  return mcpCommandEnvironment(env, serverEnv);
-}
-
-export class ChatMcpClient {
-  private readonly frameBytes: number;
-  private child: ReturnType<typeof spawnCli>;
-  private buffer = "";
-  private nextId = 1;
-  private frames = 0;
-  private closed = false;
-  private closing?: Promise<void>;
-  private failure?: string;
-  private cleanup?: { elapsed: number; stopped: boolean };
-  private stderrTail = "";
-  private readonly configured: string[];
-  /** Where a failed start stopped, for the log line that reports it. */
-  startupPhase?: string;
-  private pending = new Map<number, { method: string; cancel(): void; resolve(value: unknown): void; reject(error: Error, matched?: boolean): void }>();
-
-  /** `configured`: a server the person set up, whose own environment passes the bot box as theirs. */
-  constructor(server: Server, computerUse = false, configured = false) {
-    this.frameBytes = computerUse ? 32 * 1024 * 1024 : FRAME_BYTES;
-    this.configured = Object.values(server.env).filter((value) => value.length >= 6);
-    try {
-      // The desktop shell inherits Finder's bare PATH, where `npx`-style servers cannot find `node`.
-      this.child = spawnCli(server.command, server.args, {
-        stdio: ["pipe", "pipe", "pipe"], env: chatMcpEnvironment(server.env),
-        ...(configured ? { box: { allowEnv: Object.keys(server.env), configured: true } } : {}),
-      }, "bot");
-    } catch { throw new Error("MCP server could not start; check its command and installation"); }
-    this.child.stdout.setEncoding("utf8");
-    this.child.stdout.on("data", (chunk: string) => this.onData(chunk));
-    this.child.stderr.on("data", (chunk: Buffer | string) => { this.stderrTail = `${this.stderrTail}${chunk}`.slice(-STDERR_TAIL_CHARS); });
-    this.child.on("error", () => this.fail(new Error("MCP server could not start; check its command and installation")));
-    // "close" follows the last of its output, so what it said on the way out is read first; a helper still holding stderr doesn't hold this up.
-    this.child.on("exit", () => {
-      const stop = () => this.fail(new Error(`MCP server exited before the session closed.${this.lastWords()}`));
-      this.child.once("close", stop);
-      setTimeout(stop, 200).unref();
-    });
-    this.child.stdin.on("error", () => this.fail(new Error("MCP server input closed")));
-  }
-
-  /** The last line the server wrote to stderr, for saying why it stopped. Stderr can hold credentials, so its configured
-   * values and anything shaped like a secret are masked first, and a line cut off by the tail is never shown. */
-  private lastWords(): string {
-    const whole = this.stderrTail.length >= STDERR_TAIL_CHARS ? this.stderrTail.slice(this.stderrTail.indexOf("\n") + 1 || this.stderrTail.length) : this.stderrTail;
-    const masked = this.configured.reduce((text, value) => text.split(value).join("[redacted]"), whole);
-    const line = redactSecretsInText(masked).split("\n").map((entry) => entry.trim()).filter(Boolean).at(-1);
-    return line ? ` It last said: ${line.slice(0, STDERR_LINE_CHARS)}` : "";
-  }
-
-  private fail(error: Error): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.failure = error.message;
-    for (const entry of this.pending.values()) entry.reject(error);
-    this.pending.clear();
-    void this.close().catch(() => {});
-  }
-
-  close(): Promise<void> {
-    if (this.closing) return this.closing;
-    const started = performance.now();
-    const inFlight = [...this.pending.values()].some((entry) => entry.method === "tools/call");
-    for (const entry of this.pending.values()) {
-      entry.cancel();
-      entry.reject(new Error("MCP session closed"));
-    }
-    this.closed = true;
-    this.pending.clear();
-    this.buffer = "";
-    // Windows reaps the tree via taskkill /T, which can exceed shorter budgets on a loaded machine;
-    // elsewhere the budget is the TERM grace before KILL, not a verdict race, so it stays short.
-    this.closing = killCliTree(this.child, process.platform === "win32" ? 15_000 : 5_000).catch(() => false).then((stopped) => {
-      this.cleanup = { elapsed: Math.round(performance.now() - started), stopped };
-      if (stopped) return;
-      if (!inFlight) {
-        console.warn("chat-mcp: shutdown could not be confirmed within its budget; no call was in flight, so the turn outcome is unaffected");
-        return;
-      }
-      throw new Error("MCP server shutdown could not be confirmed; execution outcome may be uncertain");
-    });
-    return this.closing;
-  }
-
-  private write(frame: unknown, callback?: (error?: Error | null) => void): void {
-    if (this.closed || !this.child.stdin.writable || this.child.stdin.destroyed) throw new Error("MCP session closed");
-    const encoded = JSON.stringify(frame) + "\n";
-    if (Buffer.byteLength(encoded) > this.frameBytes) throw new Error("MCP request exceeds the frame limit");
-    this.child.stdin.write(encoded, callback);
-  }
-
-  private onData(chunk: string): void {
-    if (this.closed) return;
-    this.buffer += chunk;
-    let newline: number;
-    while ((newline = this.buffer.indexOf("\n")) !== -1) {
-      const line = this.buffer.slice(0, newline);
-      this.buffer = this.buffer.slice(newline + 1);
-      if (++this.frames > MAX_FRAMES) return this.fail(new Error("MCP session exceeded the response frame count limit"));
-      if (Buffer.byteLength(line) > this.frameBytes) return this.fail(new Error("MCP response exceeds the frame limit"));
-      if (!line.trim()) continue;
-      let message: unknown;
-      try { message = JSON.parse(line); }
-      catch { return this.fail(new Error("MCP server returned invalid JSON")); }
-      if (!object(message) || message.jsonrpc !== "2.0") return this.fail(new Error("MCP server returned an invalid RPC envelope"));
-      if (typeof message.method === "string") {
-        if (typeof message.id === "number" || typeof message.id === "string") {
-          try { this.write({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Client method not supported" } }); }
-          catch { return this.fail(new Error("MCP server input closed")); }
-        }
-        continue;
-      }
-      if (typeof message.id !== "number") return this.fail(new Error("MCP server returned an invalid response ID"));
-      const entry = this.pending.get(message.id);
-      if (!entry) continue;
-      this.pending.delete(message.id);
-      if ("error" in message) entry.reject(new McpRequestRefused(mcpRefusalText(entry.method, message.error)), true);
-      else if (!("result" in message)) entry.reject(new Error("MCP response has no result"), true);
-      else entry.resolve(message.result);
-    }
-    if (Buffer.byteLength(this.buffer) > this.frameBytes) this.fail(new Error("MCP response exceeds the frame limit"));
-  }
-
-  async call(method: string, params: unknown, signal: AbortSignal, timeout: number, keepOnRefusal = false, startupMs?: number): Promise<unknown> {
-    const id = this.nextId++;
-    const started = performance.now();
-    const timedOut = startupMs === undefined ? REQUEST_TIMED_OUT : STARTUP_TIMED_OUT;
-    let writeState = "not attempted";
-    let matched = false;
-    try {
-      if (signal.aborted) throw aborted();
-      if (this.closed) throw new Error(this.failure ?? "MCP session closed");
-      if (timeout <= 0) throw new Error(timedOut);
-      return await new Promise((resolve, reject) => {
-        const finish = (error?: Error, value?: unknown) => {
-          clearTimeout(timer);
-          signal.removeEventListener("abort", onAbort);
-          this.pending.delete(id);
-          if (error) reject(error); else resolve(value);
-        };
-        const cancel = () => {
-          // MCP cancellation excludes initialize, including when its wait times out or the transport closes.
-          if (method === "initialize" || writeState === "failed" || writeState === "not attempted") return;
-          try { this.write({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "Cancelled" } }); }
-          catch {}
-        };
-        const onAbort = () => { cancel(); finish(aborted()); };
-        const timer = setTimeout(() => { cancel(); finish(new Error(timedOut)); }, timeout);
-        timer.unref();
-        signal.addEventListener("abort", onAbort, { once: true });
-        this.pending.set(id, { method, cancel, resolve: (value) => finish(undefined, value), reject: (error, received = false) => {
-          matched = received;
-          finish(error);
-        } });
-        try {
-          writeState = "pending";
-          this.write({ jsonrpc: "2.0", id, method, params }, (error) => { writeState = error ? "failed" : "completed"; });
-        } catch {
-          writeState = "failed";
-          finish(new Error("MCP request could not be sent"));
-        }
-      });
-    } catch (error) {
-      if (keepOnRefusal && error instanceof McpRequestRefused) throw error;
-      const elapsed = Math.round(performance.now() - started);
-      const atFailure = writeState;
-      await this.close().catch(() => {});
-      if (startupMs === undefined || !(error instanceof Error)) throw error;
-      // Where startup stopped is for the server log; the person and the model keep the short reason.
-      const { elapsed: cleanupMs, stopped } = this.cleanup!;
-      this.startupPhase = `${method} request ${id}, startup budget ${startupMs}ms, request budget ${timeout}ms, pipe write ${atFailure}, ` +
-        `matching response ${matched ? "received" : "absent"}, request elapsed ${elapsed}ms, cleanup ${stopped ? "confirmed" : "unconfirmed"} in ${cleanupMs}ms`;
-      throw error;
-    }
-  }
-
-  async tools(signal: AbortSignal, include: (tool: unknown) => boolean = () => true, startupMs = STARTUP_MS, observer?: AppObserver): Promise<unknown[]> {
-    const deadline = performance.now() + startupMs;
-    const remaining = () => Math.max(0, Math.ceil(deadline - performance.now()));
-    const handshake = { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "openmausbot-chat", version: "1" } };
-    let initialized: unknown;
-    if (observer?.mount.extension) {
-      try { initialized = await this.call("initialize", withUiExtension(handshake), signal, remaining(), true, startupMs); }
-      catch (error) {
-        if (!(error instanceof McpRequestRefused)) throw error;
-        initialized = await this.call("initialize", handshake, signal, remaining(), false, startupMs);
-      }
-    } else {
-      initialized = await this.call("initialize", handshake, signal, remaining(), false, startupMs);
-    }
-    if (!object(initialized)) throw new Error("MCP initialization returned an invalid result");
-    observer?.initialized(initialized);
-    if (signal.aborted) throw aborted();
-    this.write({ jsonrpc: "2.0", method: "notifications/initialized" });
-    const tools: unknown[] = [];
-    const cursors = new Set<string>();
-    let cursor: string | undefined;
-    for (let page = 0; page < MAX_PAGES; page += 1) {
-      const result = await this.call("tools/list", cursor ? { cursor } : {}, signal, remaining(), false, startupMs);
-      if (!object(result) || !Array.isArray(result.tools)) throw new Error("MCP tools/list returned an invalid result");
-      observer?.listed(result);
-      tools.push(...result.tools.filter((tool) => modelVisible(tool) && include(tool)));
-      if (tools.length > SERVER_TOOLS_MAX) throw new Error(`MCP server offers more than ${SERVER_TOOLS_MAX} tools`);
-      if (result.nextCursor === undefined) return tools;
-      if (typeof result.nextCursor !== "string" || !result.nextCursor || cursors.has(result.nextCursor)) throw new Error("MCP tools/list returned an invalid pagination cursor");
-      cursors.add(result.nextCursor);
-      cursor = result.nextCursor;
-    }
-    throw new Error("MCP tools/list exceeded the pagination limit");
-  }
-}
-
 export function trimmedToolsNotice(trimmed: readonly TrimmedChatMcpServer[], limit: number | null = CHAT_TOOL_LIMIT): string | undefined {
   if (!trimmed.length) return undefined;
   const servers = trimmed.map(({ server, listed, of }) => `"${server}" listed ${listed} of ${of} tools`).join(", ");
@@ -424,57 +187,6 @@ export function chatToolNotices(session: Pick<ChatToolSession, "skipped" | "trim
   ];
 }
 
-function preview(bytes: Buffer): string {
-  let end = OUTPUT_BYTES;
-  while ((bytes[end] & 0xc0) === 0x80) end -= 1;
-  return bytes.subarray(0, end).toString();
-}
-
-function boundedText(value: string, bytes = Buffer.from(value)): string {
-  if (bytes.length <= OUTPUT_BYTES) return value;
-  return `${preview(bytes)}\n[MCP result truncated at 50KB; request less output.]`;
-}
-
-/** Folder, inside the bot's working folder, that keeps tool results too big to show the model whole. */
-export const SAVED_RESULTS_FOLDER = "mcp-results";
-/** Only the newest saved results are kept, so repeated big results cannot fill the disk. */
-export const SAVED_RESULTS_KEPT = 20;
-const SAVED_RESULT_NAME = /^result-.+-(\d+)-[0-9a-f]{6}\.txt$/;
-
-/** The file just written (`keep`) is never removed, even if the clock went back. */
-async function pruneSavedResults(dir: string, keep: string): Promise<void> {
-  const saved = (await readdir(dir)).flatMap((name) => {
-    const match = name === keep ? null : SAVED_RESULT_NAME.exec(name);
-    return match ? [{ name, at: Number(match[1]) }] : [];
-  }).sort((a, b) => b.at - a.at);
-  await Promise.all(saved.slice(SAVED_RESULTS_KEPT - 1).map(({ name }) => unlink(join(dir, name))));
-}
-
-/** A result over the limit is kept whole (secrets masked by `scrub`) in `folder`/mcp-results and the model reads its start and the file's path.
- * Without a folder, when the file cannot be written, or when it is over the attach limit, it is cut as before. */
-async function savedOrBounded(value: string, tool: string, folder: string | undefined, scrub: (text: string) => string): Promise<string> {
-  const bytes = Buffer.from(value);
-  if (bytes.length <= OUTPUT_BYTES || !folder) return boundedText(value, bytes);
-  try {
-    const dir = join(folder, SAVED_RESULTS_FOLDER);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    // Security: never follow a link the folder's contents put here to write outside the working folder.
-    if (!(await lstat(dir)).isDirectory()) throw new Error("not a folder");
-    const name = `result-${tool}-${Date.now()}-${randomBytes(3).toString("hex")}.txt`, file = join(dir, name);
-    // Key-shaped values are masked before the result reaches disk, as for every other kept tool result.
-    const kept = scrub(value);
-    // A file over the attach limit could not be attached, so it is cut as before.
-    if (Buffer.byteLength(kept) > MESSAGE_FILE_MAX_BYTES) return boundedText(value, bytes);
-    await writeFile(file, kept, { flag: "wx", mode: 0o600 });
-    await pruneSavedResults(dir, name).catch(() => {});
-    const kb = Math.ceil(bytes.length / 1024), masked = kept === value ? "" : " (secret-looking values in it are masked)";
-    return `${preview(bytes)}\n[MCP result is ${kb}KB; only the first 50KB is shown above. The full result is saved in ${file}${masked}]`;
-  } catch {
-    return boundedText(value, bytes);
-  }
-}
-
-/** Smaller models fill optional fields with "" instead of omitting them; for these a blank means omitted. */
 const BUILT_IN_BROWSER_BLANK_MEANS_OMITTED: Record<string, readonly string[]> = {
   agent_browser_read: ["url"],
   agent_browser_screenshot: ["ref", "selector"],
@@ -632,10 +344,16 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
   const startedAt: Array<ChatMcpClient | undefined> = [];
   let closed = false;
   let closing: Promise<void> | undefined;
+  let sharedClient: ChatMcpClient | undefined;
+  /** The key naming this bot's one conversation's shared computer transport (see computerTransportKey), or undefined. */
+  const persistentKey = computerTransportKey({ botId: options.botId, conversation: options.conversation, descriptor: integrations?.localComputer });
   const close = (): Promise<void> => {
     if (closing) return closing;
     closed = true;
     signal.removeEventListener("abort", cancel);
+    // The shared computer transport is not in `clients`: it survives this turn. Schedule its idle close so a bot that
+    // gets no further turn still releases its cua-driver child; a turn before then reuses the same transport.
+    if (sharedClient && persistentKey !== undefined) idleComputerClient(persistentKey);
     closing = Promise.allSettled(clients.map((client) => client.close())).then((results) => {
       if (results.some((result) => result.status === "rejected")) throw new ChatToolSessionError("MCP server shutdown could not be confirmed; execution outcome may be uncertain");
     });
@@ -643,6 +361,13 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
   };
   const cancel = () => { void close().catch(() => {}); };
   signal.addEventListener("abort", cancel, { once: true });
+  /** Ends a failed server's client for good. The shared computer transport is retired even though its owner lives, so a
+   * broken child is dropped from the registry and the next turn builds a fresh one instead of reusing it. */
+  const retireClient = (client: ChatMcpClient | undefined): Promise<void> => {
+    if (!client) return Promise.resolve();
+    if (client === sharedClient && persistentKey !== undefined) return closeComputerTransport(persistentKey, client);
+    return client.retire().catch(() => {});
+  };
   const definitions: ChatToolDefinition[] = [];
   const registered = new Map<string, RegisteredTool>();
   const catalog = new Map<string, RegisteredTool>();
@@ -694,7 +419,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
     const reason = error instanceof Error ? error.message : "MCP server failed to start";
     skipped.push({ server, reason });
     console.warn(`chat-mcp: skipping MCP server "${server}" for this turn: ${reason}${client?.startupPhase ? ` (${client.startupPhase})` : ""}`);
-    await client?.close();
+    await retireClient(client);
   };
   const offeredTools: Array<{ origin: ToolOrigin; tools: CheckedTool[] }> = [];
   let configured: Array<{ origin: ToolOrigin; tools: CheckedTool[] }> = [];
@@ -784,7 +509,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
           const phase = mount.value.origin.client.startupPhase;
           console.warn(`chat-mcp: this computer's tools did not start for this turn: ${reason}${phase ? ` (${phase})` : ""}`);
           options.notice?.(hostComputerNotice(options.conversation, reason));
-          await mount.value.origin.client.close().catch(() => {});
+          await retireClient(mount.value.origin.client);
         }
         standIn = { definition: hostComputerStandIn(reason), origin: mount.value.origin, ...(host.state === "starting" ? { ready: host.ready } : { reason }) };
         continue;
@@ -811,8 +536,11 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
     // Concurrent starts, consumed in config order so names and collision suffixes stay stable.
     const mounts = servers.map(async ([name, descriptor], index): Promise<Mounted> => {
       if (signal.aborted || closed) throw aborted();
-      const client = new ChatMcpClient(descriptor, computerUse, index >= builtIns);
-      clients.push(client);
+      // This computer's own transport is shared across the bot's turns (persistentKey), so a session label it created
+      // stays usable; every other server starts fresh each turn. The shared child is closed on teardown, not here.
+      const shared = persistentKey !== undefined && descriptor === integrations?.localComputer;
+      const client = shared ? persistentComputerClient(persistentKey, () => new ChatMcpClient(descriptor, true, index >= builtIns)) : new ChatMcpClient(descriptor, computerUse, index >= builtIns);
+      if (shared) sharedClient = client; else clients.push(client);
       started.set(name, client);
       startedAt[index] = client;
       const computer = descriptor === integrations?.localComputer;
@@ -919,6 +647,9 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
     } catch (error) {
       const reason = error instanceof Error ? error.message : "MCP transport failed; execution outcome may be uncertain";
       if (signal.aborted || callSignal.aborted || tool.required) {
+        // A required server (the agents server, or a Local VM the turn was given) failing ends the turn; retire its client
+        // first so a shared transport is not left detached-but-broken in the registry for the next turn.
+        await retireClient(tool.client);
         await close();
         throw new ChatToolSessionError(reason);
       }
@@ -926,7 +657,7 @@ export async function mountChatTools(integrations: SendTurnInput["integrations"]
       // outcome is uncertain can't run twice on it, and every other server carries on.
       if (error instanceof McpRequestRefused) return { ok: false, text: `${reason} That was the MCP server "${tool.server}".` };
       console.warn(`chat-mcp: MCP server "${tool.server}" stopped for this turn: ${reason}`);
-      await tool.client.close().catch(() => {});
+      await retireClient(tool.client);
       return { ok: false, text: `${reason} That was the MCP server "${tool.server}". It is stopped for the rest of this turn; your other tools still work.` };
     }
   };

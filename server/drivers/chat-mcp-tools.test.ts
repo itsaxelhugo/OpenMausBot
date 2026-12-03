@@ -8,6 +8,7 @@ import { augmentedPath } from "../env-path.ts";
 import { MESSAGE_FILE_MAX_BYTES } from "../message-file.ts";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { ChatMcpClient, ChatToolSessionError, SAVED_RESULTS_FOLDER, SAVED_RESULTS_KEPT, agentsStartupMs, chatMcpEnvironment, chatToolNotices, directServers, joinLateChatTools, mcpStartupMs, mountChatTools, trimmedToolsNotice, type ChatToolDefinition, type ChatToolSession } from "./chat-mcp-tools.ts";
+import { closeAllComputerTransports, closeComputerTransport, computerTransportKey } from "./computer-transport.ts";
 import { EXECUTOR_LIKE_TOOLS } from "../testing/executor-like-tools.ts";
 import type { ToolScope } from "../../shared/tool-scope.ts";
 import type { SendTurnInput } from "../contracts.ts";
@@ -131,6 +132,7 @@ function alive(pid: number): boolean {
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  closeAllComputerTransports();
   for (const controller of controllers.splice(0)) controller.abort();
   await Promise.all(sessions.splice(0).map((session) => session.close()));
   for (const dir of dirs.splice(0)) rmSync(dir, { force: true, recursive: true });
@@ -1782,5 +1784,101 @@ describe("Chat MCP servers starting in the background", () => {
       expect(names(session)).toContain("slow_write");
       expect(await session.join()).toBeUndefined();
     }
+  });
+});
+
+/** A bot's shared computer transport: the same bot+conversation reuses one cua-driver child across turns, so a session
+ * label the bot created in an earlier turn is still usable; a different bot or conversation never shares it, and every
+ * non-computer server still starts fresh each turn. */
+describe("persistent computer transport", () => {
+  // The one cua-driver child this turn's computer mount spawned, found by its receipt (owner pid included by spawnCli).
+  const computerSpawns = (receipt: string) => spawned.filter((entry) => entry.opts.env?.RECEIPT === receipt);
+  const mountTurn = async (integrations: NonNullable<Parameters<typeof mountChatTools>[0]>, signal: AbortSignal, options: Parameters<typeof mountChatTools>[9]) => {
+    const session = await mountChatTools(integrations, signal, true, undefined, undefined, undefined, undefined, undefined, undefined, options);
+    sessions.push(session);
+    return session;
+  };
+
+  it("names one transport per bot and conversation, never sharing across them", () => {
+    const a = computerTransportKey({ botId: "bot-a", conversation: "thread-1" });
+    const same = computerTransportKey({ botId: "bot-a", conversation: "thread-1" });
+    expect(a).toBe(same);
+    expect(a).not.toBe(computerTransportKey({ botId: "bot-b", conversation: "thread-1" }));
+    expect(a).not.toBe(computerTransportKey({ botId: "bot-a", conversation: "thread-2" }));
+    // No bot or no conversation means no shared transport: the computer mounts per turn as before.
+    expect(computerTransportKey({ botId: "bot-a" })).toBeUndefined();
+    expect(computerTransportKey({ conversation: "thread-1" })).toBeUndefined();
+    // A re-pointed host computer (a rebuilt generation) never reuses the old transport key.
+    expect(a).not.toBe(computerTransportKey({ botId: "bot-a", conversation: "thread-1", descriptor: { command: "/other", args: ["mcp"], env: {} } }));
+  });
+
+  it("reuses one computer child across two turns of a bot, and starts a fresh one for another bot", async () => {
+    spawned.length = 0;
+    const one = fixture();
+    const two = fixture();
+    const turnA = new AbortController(), turnB = new AbortController(), other = new AbortController();
+    controllers.push(turnA, turnB, other);
+    const keyA = computerTransportKey({ botId: "bot-a", conversation: "t", descriptor: one.server })!;
+
+    const first = await mountTurn({ localComputer: one.server }, turnA.signal, { conversation: "t", botId: "bot-a" });
+    await first.close();
+    // Turn one's close detaches the shared transport; its child stays alive for the next turn.
+    expect(computerSpawns(one.receipt).length).toBe(1);
+    const pidOne = one.read().pid;
+    expect(alive(pidOne)).toBe(true);
+
+    const second = await mountTurn({ localComputer: one.server }, turnB.signal, { conversation: "t", botId: "bot-a" });
+    await second.close();
+    // No new child for the same bot+conversation: the same transport is reused, so its labels survive.
+    expect(computerSpawns(one.receipt).length).toBe(1);
+    expect(one.read().pid).toBe(pidOne);
+
+    // A different bot never shares the first bot's transport: it gets its own child.
+    const third = await mountTurn({ localComputer: two.server }, other.signal, { conversation: "t", botId: "bot-b" });
+    await third.close();
+    expect(computerSpawns(two.receipt).length).toBe(1);
+
+    // Teardown closes the shared child for good: its registry entry is gone, so the next turn builds a fresh transport.
+    closeComputerTransport(keyA);
+    const turnC = new AbortController();
+    controllers.push(turnC);
+    const fourth = await mountTurn({ localComputer: one.server }, turnC.signal, { conversation: "t", botId: "bot-a" });
+    await fourth.close();
+    expect(computerSpawns(one.receipt).length).toBe(2);
+    closeAllComputerTransports();
+  });
+
+  it("does not share a transport when botId or conversation is absent (per-turn as before)", async () => {
+    spawned.length = 0;
+    const f = fixture();
+    const turnA = new AbortController(), turnB = new AbortController();
+    controllers.push(turnA, turnB);
+    const first = await mountTurn({ localComputer: f.server }, turnA.signal, { conversation: "t" });
+    await first.close();
+    const pidOne = f.read().pid;
+    expect(alive(pidOne)).toBe(false);
+    const second = await mountTurn({ localComputer: f.server }, turnB.signal, { conversation: "t" });
+    await second.close();
+    expect(computerSpawns(f.receipt).length).toBe(2);
+    closeAllComputerTransports();
+  });
+
+  it("keeps the shared child alive when a turn is aborted (only its own calls end)", async () => {
+    spawned.length = 0;
+    const f = fixture();
+    const turnA = new AbortController();
+    controllers.push(turnA);
+    const first = await mountTurn({ localComputer: f.server }, turnA.signal, { conversation: "t", botId: "bot-a" });
+    const pidOne = f.read().pid;
+    // Aborting the turn ends its calls but leaves the shared transport for the next turn.
+    turnA.abort();
+    await expect(first.execute("computer_write", { value: "x" }, turnA.signal)).rejects.toBeInstanceOf(ChatToolSessionError);
+    expect(alive(pidOne)).toBe(true);
+    const turnB = new AbortController();
+    controllers.push(turnB);
+    const second = await mountTurn({ localComputer: f.server }, turnB.signal, { conversation: "t", botId: "bot-a" });
+    expect(computerSpawns(f.receipt).length).toBe(1);
+    await second.close();
+    closeAllComputerTransports();
   });
 });

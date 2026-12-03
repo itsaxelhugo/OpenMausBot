@@ -12,6 +12,7 @@ import { AGENTS_MCP_ENV } from "./agents-mcp-env.ts";
 import { OWN_APPS_SERVER } from "../../shared/own-apps.ts";
 import { shareToolBudget, TOOL_LIMIT_ENV, TOOL_LIMIT_HEADER } from "../tool-count-limit.ts";
 import { agentsToolList } from "./agents-mcp.ts";
+import { acpComputerMount } from "./acp-local-computer.ts";
 
 export interface TurnStdioMcpServer {
   name: string;
@@ -23,7 +24,7 @@ export interface TurnStdioMcpServer {
 /** URL servers always go through OpenMausBot's remote proxy: agents' own MCP clients add capability
  * fields strict servers refuse. Under a schema profile OpenMausBot fits every tool list: its own proxies and gates read
  * the profile, and the person's stdio servers go through a gate. */
-export function turnStdioMcpServers(turn: SendTurnInput, options: { schemaProfile?: ToolSchemaProfileId; toolBudget?: number } = {}): TurnStdioMcpServer[] {
+export function turnStdioMcpServers(turn: SendTurnInput, options: { schemaProfile?: ToolSchemaProfileId; toolBudget?: number; acp?: boolean } = {}): TurnStdioMcpServer[] {
   const { schemaProfile, toolBudget } = options;
   const servers: TurnStdioMcpServer[] = [];
   const observedCommands = new Map<string, AppMount>();
@@ -35,8 +36,8 @@ export function turnStdioMcpServers(turn: SendTurnInput, options: { schemaProfil
   add("data", turn.integrations?.data);
   add("email", turn.integrations?.email);
   add("device", turn.integrations?.device);
-  // Cua connections expose Cua Driver's own MCP server; a cloud turn runs on its boat, so none is mounted.
-  add("computer", turn.integrations?.localComputer);
+  const computer = turn.integrations?.localComputer;
+  add("computer", options.acp ? acpComputerMount(turn, canUseMcpServer(turn.toolScope, "computer") ? computer : undefined) : computer);
   // The person's own servers before the connected-apps aggregation: an engine lists tools in mount order, so a dedicated
   // server's tools come ahead of composio's pack, and a tool budget's remainder reaches them first. A residual name
   // collision still keeps the built-in, the aggregation included.
@@ -122,7 +123,7 @@ export function ownMcpOverHttp(server: TurnStdioMcpServer): { url: string; heade
  * with a note — and the URL form is not used, whose endpoints strip nothing. */
 export function acpMcpServers(turn: SendTurnInput, options: { http?: boolean; engine?: string; toolBudget?: number; textOnlyTools?: boolean } = {}): AcpMcpServer[] {
   const schemaProfile = toolSchemaProfileFor({ engine: options.engine })?.id;
-  const servers = turnStdioMcpServers(turn, { schemaProfile, toolBudget: options.toolBudget })
+  const servers = turnStdioMcpServers(turn, { schemaProfile, toolBudget: options.toolBudget, acp: true })
     .map((server) => options.textOnlyTools === true
       ? { ...server, env: { ...server.env, [TEXT_ONLY_TOOLS_ENV]: "1" } }
       : server)
