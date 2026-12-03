@@ -21,7 +21,7 @@ export const limitQuietMs = (): number => {
 export const usageLimitWait = (status: number | null | undefined, waitMs: number | null | undefined): boolean =>
   status === 429 && (waitMs ?? 0) > limitQuietMs();
 
-export type EngineFailureKind = "credits" | "usage_limit" | "rate_limit" | "overloaded" | "server" | "tool_schema" | "tool_count" | "image_content" | "model_no_route" | "refused";
+export type EngineFailureKind = "credits" | "usage_limit" | "rate_limit" | "overloaded" | "server" | "tool_schema" | "tool_count" | "image_content" | "image_count" | "model_no_route" | "refused";
 
 /** A provider refusing for want of credit or payment, in its own words (402 is read from the status). */
 const OUT_OF_CREDITS = /\bpayment required\b|\binsufficient (?:account )?(?:funds|balance|credits?)\b|\b(?:credit|account) balance is too low\b|\bout of credits?\b|\bno credits? (?:left|remaining)\b|\bused all (?:available |of (?:your|its) )?credits\b/i;
@@ -38,6 +38,12 @@ const SCHEMA_TOO_LARGE = /exceeds maximum allowed size|\btoo (?:large|long|big)\
  * text-only model cannot read: an image that reached the conversation — attached in chat or returned by a tool — is
  * resent with every turn, so each one fails with these words. */
 const IMAGE_CONTENT = /\bmessages\.content\.type is invalid, allowed values: \[['"]text['"]\]/i;
+/** A model given more images in one request than it accepts: OpenCode's provider layer answers session/prompt with
+ * `Internal error: Too many images in request: 31 > 30 (session/prompt, service: session, APIError)`. Every one of
+ * these pictures (a chat attachment or a screenshot a tool returned) is resent with the turn, so a plain retry
+ * sends the same oversized request and fails the same way. The last alternative is this module's own plain message,
+ * so a routine reading it back knows a second start fails the same way. */
+const IMAGE_COUNT = /\btoo many images in (?:the )?request\b|\bmaximum (?:number of )?images\b|\bimages? (?:exceed|over) (?:the )?(?:max|limit)\b|\bmore images\b[^.]*\bthan this model accepts in one request\b/i;
 /** The model OpenCode 2.2.5 names in a no-route refusal ("Unsupported package for <id>: <package>", "Model unavailable:
  * <id>", "Cannot initialize <id>: …"); an id may hold a colon ("ollama-cloud/deepseek-v4.1-flash:1017"). */
 const NO_ROUTE_MODEL = /\b(?:Unsupported package for|Variant unavailable for|Cannot initialize|Model unavailable:) (\S+?)[:.]?(?=\s|$)/i;
@@ -100,6 +106,7 @@ export function engineFailureKind(text: string, status = httpStatusOf(text)): En
   if (TOOL_SCHEMA.test(text)) return "tool_schema";
   if (toolCountLimitFromError(text) !== undefined) return "tool_count";
   if (IMAGE_CONTENT.test(text)) return "image_content";
+  if (IMAGE_COUNT.test(text)) return "image_count";
   if (MODEL_NO_ROUTE.test(text)) return "model_no_route";
   if (status !== null) return status >= 500 ? "server" : "refused";
   return null;
@@ -153,6 +160,7 @@ export function engineFailure(
         : noticeFailure("chat.notice.toolCount", { provider, limit: String(limit) });
     }
     case "image_content": return noticeFailure("chat.notice.imageContent", { provider });
+    case "image_count": return { message: `${provider} refused this turn because it carried more images (a chat attachment or a screenshot a tool returned) than this model accepts in one request, so nothing ran. A retry sends the same request and fails the same way. Start a fresh conversation, or remove some images before retrying.` };
     case "model_no_route": {
       const model = NO_ROUTE_MODEL.exec(text)?.[1];
       return model ? noticeFailure("chat.notice.modelNoRoute", { provider, model }) : noticeFailure("chat.notice.modelNoRouteUnnamed", { provider });
@@ -218,7 +226,7 @@ export function plainFailureMessage(provider: string, text: string): string {
 
 export function plainFailure(provider: string, text: string): { message: string; text?: ServerText } {
   const kind = engineFailureKind(text);
-  return kind === "credits" || kind === "tool_schema" || kind === "tool_count" || kind === "image_content"
+  return kind === "credits" || kind === "tool_schema" || kind === "tool_count" || kind === "image_content" || kind === "image_count"
     ? engineFailure(provider, text, { kind })! : { message: text };
 }
 
