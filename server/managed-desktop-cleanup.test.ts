@@ -53,6 +53,8 @@ function fixture(kind: "direct" | "group", threadIds = ["first"]) {
   const directRequestOwners = new Map<string, { messageId?: string; stopped: boolean; generations: Set<string> }>();
   const stopAwaiting: string[] = [], patched: Array<[string, string, object]> = [];
   const stoppedCards: string[] = [];
+  // Which turn generations had their managed Chrome windows closed (the macOS pilot; inert while it is off).
+  const windowsEnded: string[] = [];
   for (const threadId of threadIds) {
     const bot = { id: threadId, busy: true, modelSelection: { instanceId: "company" } };
     bots.set(threadId, bot); tasks.set(threadId, { threadId, busy: true });
@@ -94,6 +96,7 @@ function fixture(kind: "direct" | "group", threadIds = ["first"]) {
     cancelYourComputerAsks: (threadId: string, generation?: string) => {
       if (generation === undefined || yourComputerAsks.get(threadId) === generation) yourComputerAsks.delete(threadId);
     },
+    managedWindows: { end: (owner: Owner) => windowsEnded.push(owner.generation) },
     turnResources: { release() {} }, cloudComputerPower: { released() {} }, settlingResourceOwners: new Map(), turnComputerResources: new Map(), teamComputerTurns: new Map(),
     coordinator: { stopAwaitingDirect: (threadId: string) => { stopAwaiting.push(threadId); } },
     stopParkedCards: (threadId: string) => stoppedCards.push(threadId),
@@ -116,7 +119,7 @@ function fixture(kind: "direct" | "group", threadIds = ["first"]) {
     bots, tasks, groups, owners, directBots, speakers, vmLeases, approvals, screens, watched,
     autoVmClaims, yourComputerAsks,
     interruptCalls, cancelled, revoked, messages, settled, detached, roomStops, causes,
-    directRequestOwners, stopAwaiting, patched,
+    directRequestOwners, stopAwaiting, patched, windowsEnded,
     context,
     stop: () => context.stopCompanyInstances(["company"]) as Promise<void>,
     interrupt: (threadId: string) => context.interruptDirectThread(threadId, threadId) as Promise<void>,
@@ -144,6 +147,7 @@ function expectPersonalResources(f: ReturnType<typeof fixture>, threadId: string
   expect(f.screens.has(threadId)).toBe(true);
   expect(f.watched.has(threadId)).toBe(true);
   expect(f.messages).not.toContain(threadId);
+  expect(f.windowsEnded).not.toContain(`personal-${threadId}`);
 }
 
 it("preserves a personal direct turn started while a slower Company sibling is stopping", async () => {
@@ -221,6 +225,7 @@ for (const kind of ["direct", "group"] as const) {
     expect(f.yourComputerAsks.has("first")).toBe(false);
     expect(f.approvals.has("first")).toBe(false);
     expect(f.watched.has("first")).toBe(false);
+    expect(f.windowsEnded).toEqual(["company-first"]);
     if (kind === "direct") {
       expect(f.directBots.has("first")).toBe(false);
       expect(f.tasks.get("first")?.busy).toBe(false);

@@ -7,6 +7,7 @@ import { isSkillSwitchAction, skillSwitchVerb } from "../../shared/skill-request
 import { EMAIL_CREDENTIAL } from "../../shared/email.ts";
 import { noCloudComputerNote } from "../../shared/team-setup.ts";
 
+import { MANAGED_WINDOW_PATH, MANAGED_WINDOW_TOOL } from "../managed-window-tool.ts";
 import { peerName } from "../peer-roster.ts";
 import { callCardTool, CARD_TOOL_NAMES } from "./agents-call-cards.ts";
 import { callTriggerTool, TRIGGER_TOOL_NAMES } from "./agents-call-triggers.ts";
@@ -962,6 +963,13 @@ export async function callTool(called: string, input: Json, context: ToolCallCon
   if (name === "mcp_server") {
     const r = await apiResponse("/api/internal/mcp-servers", { method: "POST", body: JSON.stringify(args) });
     if (!r.ok) return { text: String(r.body.error ?? `mcp_server failed (HTTP ${r.status}).`), isError: true };
+    return { text: String(r.body.text ?? "") };
+  }
+  if (name === MANAGED_WINDOW_TOOL) {
+    const supplied = { ...args };
+    for (const key of ["url", "display", "selector", "value"]) if (supplied[key] === null) delete supplied[key];
+    const r = await apiResponse(MANAGED_WINDOW_PATH, { method: "POST", body: JSON.stringify(supplied) });
+    if (!r.ok) return { text: String(r.body.error ?? "Managed window request failed."), isError: true };
     return { text: String(r.body.text ?? "") };
   }
   if (name === "app_settings") {
